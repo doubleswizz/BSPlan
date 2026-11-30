@@ -87,14 +87,25 @@ object ShareUi {
     private fun storePicture(context: Context, name: String, maxWidth: Int, maxHeight: Int): Stored? {
         val decoded = SharedInbox.picture(SharedInbox.imageFile(context, name), maxOf(maxWidth, maxHeight)) ?: return null
         val (width, height) = fit(decoded.width, decoded.height, maxWidth, maxHeight)
-        val flat = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        Canvas(flat).apply {
-            drawColor(android.graphics.Color.WHITE)
-            drawBitmap(Bitmap.createScaledBitmap(decoded, width, height, true), 0f, 0f, null)
+        val scaled = if (decoded.width == width && decoded.height == height) {
+            decoded
+        } else {
+            Bitmap.createScaledBitmap(decoded, width, height, true)
         }
-        val file = File(ensureImagesFolder(context), "shared-${UUID.randomUUID()}.jpg")
-        file.outputStream().use { flat.compress(Bitmap.CompressFormat.JPEG, 90, it) }
-        return Stored(file.toUri().toString(), width, height)
+        val flat = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        return try {
+            Canvas(flat).apply {
+                drawColor(android.graphics.Color.WHITE)
+                drawBitmap(scaled, 0f, 0f, null)
+            }
+            val file = File(ensureImagesFolder(context), "shared-${UUID.randomUUID()}.jpg")
+            file.outputStream().use { flat.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+            Stored(file.toUri().toString(), width, height)
+        } finally {
+            flat.recycle()
+            if (scaled !== decoded) scaled.recycle()
+            decoded.recycle()
+        }
     }
 
     /** Today's Memos: the open page when it's empty, else new pages. No AI, works offline. Null: nothing usable came. */

@@ -41,6 +41,7 @@ import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -61,6 +62,7 @@ import androidx.compose.ui.window.PopupProperties
 import com.bsplan.app.R
 import com.bsplan.app.data.StorageCalculator
 import com.bsplan.app.data.datastore.GlobalAppSettings
+import com.bsplan.app.data.db.KvProxy
 import com.bsplan.app.sync.BackupStateDetector
 import com.bsplan.app.sync.DriveBackupService
 import com.bsplan.app.sync.ExportService
@@ -82,7 +84,9 @@ import com.bsplan.app.ui.components.StorageInfoCard
 import com.bsplan.app.ui.noRippleClickable
 import com.bsplan.app.ui.theme.EInkTheme
 import com.google.android.gms.auth.api.signin.GoogleSignIn
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Data & Backup Dialog - Storage, backup, restore, and maintenance.
@@ -216,9 +220,29 @@ fun DataBackupDialog(
     var showLocalRestoreConfirmation by remember { mutableStateOf(false) }
     var pendingRestorePreview by remember { mutableStateOf<ImportService.BackupPreview?>(null) }
     var pendingRestoreFile by remember { mutableStateOf<java.io.File?>(null) }
+    var pendingRestoreDeleteAfter by remember { mutableStateOf(false) }
     var pendingRestoreUri by remember { mutableStateOf<android.net.Uri?>(null) }
     var showBackupFilePicker by remember { mutableStateOf(false) }
     var lastLocalBackupTime by remember { mutableStateOf(GlobalAppSettings.current.lastLocalBackupTime) }
+    var googleSignInForRestore by remember { mutableStateOf(false) }
+
+    fun clearPendingRestore() {
+        val fileToDelete = if (pendingRestoreDeleteAfter) pendingRestoreFile else null
+        showLocalRestoreConfirmation = false
+        pendingRestorePreview = null
+        pendingRestoreFile = null
+        pendingRestoreDeleteAfter = false
+        pendingRestoreUri = null
+        fileToDelete?.delete()
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (pendingRestoreDeleteAfter) {
+                pendingRestoreFile?.delete()
+            }
+        }
+    }
 
     // Function to detect backup state
     fun detectBackupState() {
@@ -280,38 +304,6 @@ fun DataBackupDialog(
         }
     }
 
-    // Function to restore a backup
-    fun restoreBackup(backup: DriveBackupService.BackupInfo) {
-        coroutineScope.launch {
-            isRestoreInProgress = true
-            restoreStatus = "Downloading backup..."
-
-            // Step 1: Download from Drive
-            when (val downloadResult = driveBackupService.downloadBackup(backup.fileId)) {
-                is DriveBackupService.DownloadResult.Success -> {
-                    restoreStatus = "Restoring data..."
-
-                    // Step 2: Import the backup
-                    when (val importResult = importService.restoreBackup(downloadResult.content)) {
-                        is ImportService.ImportResult.Success -> {
-                            restoreStatus = "✓ Restore complete: ${importResult.eventsRestored} events, ${importResult.tasksRestored} tasks, ${importResult.strokesRestored} strokes"
-                            // Refresh storage info after restore
-                            storageInfo = StorageCalculator.calculateStorage(context)
-                        }
-                        is ImportService.ImportResult.Error -> {
-                            restoreStatus = "Restore failed: ${importResult.message}"
-                        }
-                    }
-                }
-                is DriveBackupService.DownloadResult.Error -> {
-                    restoreStatus = "Download failed: ${downloadResult.message}"
-                }
-            }
-
-            isRestoreInProgress = false
-        }
-    }
-
     // Activity result launcher for Google sign-in
     val signInLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -330,18 +322,21 @@ fun DataBackupDialog(
                 isSignedIn = true
                 userEmail = account.email
 
-                // DO NOT auto-enable backup - detect state first
-                // State detection will determine if we should show restore UI or enable backup
+                // Only auto-enable Drive backup when signing in for Backup (never from Restore)
+                // and listing Drive backups succeeds with zero existing backups.
+                val forRestore = googleSignInForRestore
                 coroutineScope.launch {
-                    folderStatus = "Checking for existing backups..."
-                    isDetectingState = true
-                    detectedBackupState = backupStateDetector.detectState()
-                    isDetectingState = false
-
-                    // If backup is already enabled OR no existing backups, proceed normally
-                    val state = detectedBackupState
-                    if (state != null && state.uiState == BackupStateDetector.UIState.NO_BACKUPS) {
-                        // No existing backups - safe to enable backup automatically
+                    val lookup = if (!forRestore && !isDriveBackupEnabled) {
+                        folderStatus = "Checking for existing backups..."
+                        isDetectingState = true
+                        driveBackupService.listBackups().also { isDetectingState = false }
+                    } else {
+                        null
+                    }
+                    if (!forRestore && !isDriveBackupEnabled &&
+                        lookup is DriveBackupService.ListResult.Success &&
+                        lookup.backups.isEmpty()
+                    ) {
                         isDriveBackupEnabled = true
                         authManager.setDriveBackupEnabled(true)
 
@@ -357,11 +352,9 @@ fun DataBackupDialog(
                                 folderStatus = "Folder setup failed: ${folderResult.message}"
                             }
                         }
-                    } else if (state != null && state.uiState == BackupStateDetector.UIState.BACKUP_ENABLED) {
-                        // Backup already enabled
+                    } else if (isDriveBackupEnabled) {
                         folderStatus = "✓ Backup folder ready"
                     } else {
-                        // Existing backups detected - UI will show ExistingBackupDetectedCard
                         folderStatus = null
                     }
 
@@ -389,11 +382,14 @@ fun DataBackupDialog(
 
                 when (val result = localBackupService.saveBackupToUri(uri)) {
                     is LocalBackupService.SaveResult.Success -> {
-                        lastLocalBackupTime = System.currentTimeMillis()
-                        // Update global settings
-                        GlobalAppSettings.update(
-                            GlobalAppSettings.current.copy(lastLocalBackupTime = lastLocalBackupTime)
-                        )
+                        val now = System.currentTimeMillis()
+                        lastLocalBackupTime = now
+                        // Update global settings and persist to Room so timestamp survives restarts
+                        val updatedSettings = GlobalAppSettings.current.copy(lastLocalBackupTime = now)
+                        GlobalAppSettings.update(updatedSettings)
+                        withContext(Dispatchers.IO) {
+                            KvProxy(context).setAppSettings(updatedSettings)
+                        }
                         // Refresh storage info
                         storageInfo = StorageCalculator.calculateStorage(context)
                         // Navigate to success with file name
@@ -604,7 +600,10 @@ fun DataBackupDialog(
                                     onLocalSelected = {
                                         createBackupLauncher.launch(localBackupService.generateBackupFileName())
                                     },
-                                    onSignInClick = { signInLauncher.launch(authManager.getSignInIntent()) }
+                                    onSignInClick = {
+                                        googleSignInForRestore = false
+                                        signInLauncher.launch(authManager.getSignInIntent())
+                                    }
                                 )
 
                                 is BackupDialogPhase.RestoreSource -> RestoreSourceContent(
@@ -613,7 +612,10 @@ fun DataBackupDialog(
                                     signInError = signInError,
                                     onCloudSelected = { navigateTo(BackupDialogPhase.CloudRestoreFlow) },
                                     onLocalSelected = { showBackupFilePicker = true },
-                                    onSignInClick = { signInLauncher.launch(authManager.getSignInIntent()) }
+                                    onSignInClick = {
+                                        googleSignInForRestore = true
+                                        signInLauncher.launch(authManager.getSignInIntent())
+                                    }
                                 )
 
                                 is BackupDialogPhase.CloudBackupFlow -> CloudBackupFlowContent(
@@ -638,20 +640,24 @@ fun DataBackupDialog(
 
                                             when (val exportResult = exportService.createBackup()) {
                                                 is ExportService.ExportResult.Success -> {
-                                                    folderStatus = "Uploading to Google Drive..."
+                                                    try {
+                                                        folderStatus = "Uploading to Google Drive..."
 
-                                                    when (val uploadResult = driveBackupService.uploadBackup(exportResult.backupFile)) {
-                                                        is DriveBackupService.UploadResult.Success -> {
-                                                            lastBackupTime = System.currentTimeMillis()
-                                                            folderStatus = "\u2713 Backup complete: ${uploadResult.fileName}"
-                                                            currentPhase = BackupDialogPhase.Success(
-                                                                title = "Backup Complete",
-                                                                details = listOf("Saved to Google Drive: ${uploadResult.fileName}")
-                                                            )
+                                                        when (val uploadResult = driveBackupService.uploadBackup(exportResult.backupFile)) {
+                                                            is DriveBackupService.UploadResult.Success -> {
+                                                                lastBackupTime = System.currentTimeMillis()
+                                                                folderStatus = "\u2713 Backup complete: ${uploadResult.fileName}"
+                                                                currentPhase = BackupDialogPhase.Success(
+                                                                    title = "Backup Complete",
+                                                                    details = listOf("Saved to Google Drive: ${uploadResult.fileName}")
+                                                                )
+                                                            }
+                                                            is DriveBackupService.UploadResult.Error -> {
+                                                                folderStatus = "Upload failed: ${uploadResult.message}"
+                                                            }
                                                         }
-                                                        is DriveBackupService.UploadResult.Error -> {
-                                                            folderStatus = "Upload failed: ${uploadResult.message}"
-                                                        }
+                                                    } finally {
+                                                        exportResult.backupFile.delete()
                                                     }
                                                 }
                                                 is ExportService.ExportResult.Error -> {
@@ -683,28 +689,38 @@ fun DataBackupDialog(
                                     onRefreshBackups = { loadBackups() },
                                     onRestoreBackup = { backup ->
                                         coroutineScope.launch {
-                                            // Navigate to Processing phase for clear feedback
-                                            currentPhase = BackupDialogPhase.Processing("Downloading backup from Google Drive...")
-                                            phaseHistory.clear()
+                                            isRestoreInProgress = true
+                                            restoreStatus = "Downloading backup from Google Drive..."
 
-                                            when (val downloadResult = driveBackupService.downloadBackup(backup.fileId)) {
-                                                is DriveBackupService.DownloadResult.Success -> {
-                                                    currentPhase = BackupDialogPhase.Processing("Restoring your data...")
-
-                                                    when (val r = importService.restoreBackup(downloadResult.content)) {
-                                                        is ImportService.ImportResult.Success -> {
-                                                            // Caches and page previews still hold the old data
-                                                            PostRestore.invalidateCachesAndRestart(context)
+                                            when (val downloadResult = driveBackupService.downloadBackupToFile(backup.fileId)) {
+                                                is DriveBackupService.DownloadFileResult.Success -> {
+                                                    val downloadedFile = downloadResult.file
+                                                    var handedOff = false
+                                                    try {
+                                                        restoreStatus = "Checking backup contents..."
+                                                        when (val previewResult = localBackupService.previewBackupFromFile(downloadedFile)) {
+                                                            is LocalBackupService.PreviewResult.Success -> {
+                                                                clearPendingRestore()
+                                                                pendingRestorePreview = previewResult.preview
+                                                                pendingRestoreFile = downloadedFile
+                                                                pendingRestoreDeleteAfter = true
+                                                                showLocalRestoreConfirmation = true
+                                                                restoreStatus = null
+                                                                handedOff = true
+                                                            }
+                                                            is LocalBackupService.PreviewResult.Error -> {
+                                                                restoreStatus = "Backup could not be read: ${previewResult.message}"
+                                                            }
                                                         }
-                                                        is ImportService.ImportResult.Error -> {
-                                                            currentPhase = BackupDialogPhase.Error("Restore failed: ${r.message}")
-                                                        }
+                                                    } finally {
+                                                        if (!handedOff) downloadedFile.delete()
                                                     }
                                                 }
-                                                is DriveBackupService.DownloadResult.Error -> {
-                                                    currentPhase = BackupDialogPhase.Error("Download failed: ${downloadResult.message}")
+                                                is DriveBackupService.DownloadFileResult.Error -> {
+                                                    restoreStatus = "Download failed: ${downloadResult.message}"
                                                 }
                                             }
+                                            isRestoreInProgress = false
                                         }
                                     }
                                 )
@@ -806,8 +822,10 @@ fun DataBackupDialog(
 
                     when (val result = localBackupService.previewBackupFromFile(file)) {
                         is LocalBackupService.PreviewResult.Success -> {
+                            clearPendingRestore()
                             pendingRestorePreview = result.preview
                             pendingRestoreFile = file
+                            pendingRestoreDeleteAfter = false
                             showLocalRestoreConfirmation = true
                             localRestoreStatus = null
                         }
@@ -823,7 +841,7 @@ fun DataBackupDialog(
         )
     }
 
-    // Local restore confirmation popup
+    // Restore confirmation popup (used for both local files and downloaded Google Drive backups)
     if (showLocalRestoreConfirmation && pendingRestorePreview != null) {
         LocalRestoreConfirmationPopup(
             preview = pendingRestorePreview!!,
@@ -831,40 +849,42 @@ fun DataBackupDialog(
                 showLocalRestoreConfirmation = false
                 // Perform the actual restore (supports both File and Uri paths)
                 val file = pendingRestoreFile
+                val deleteAfter = pendingRestoreDeleteAfter
                 val uri = pendingRestoreUri
+                pendingRestorePreview = null
+                pendingRestoreFile = null
+                pendingRestoreDeleteAfter = false
+                pendingRestoreUri = null
                 if (file != null || uri != null) {
                     coroutineScope.launch {
                         // Navigate to Processing phase to show user we're working
                         currentPhase = BackupDialogPhase.Processing("Restoring your data...")
                         phaseHistory.clear() // Clear history so back button doesn't interfere
 
-                        val restoreResult = if (file != null) {
-                            localBackupService.restoreBackupFromFile(file)
-                        } else {
-                            localBackupService.restoreBackupFromUri(uri!!)
-                        }
-
-                        when (restoreResult) {
-                            is LocalBackupService.RestoreResult.Success -> {
-                                // Caches and page previews still hold the old data
-                                PostRestore.invalidateCachesAndRestart(context)
+                        try {
+                            val restoreResult = if (file != null) {
+                                localBackupService.restoreBackupFromFile(file)
+                            } else {
+                                localBackupService.restoreBackupFromUri(uri!!)
                             }
-                            is LocalBackupService.RestoreResult.Error -> {
-                                currentPhase = BackupDialogPhase.Error("Restore failed: ${restoreResult.message}")
-                            }
-                        }
 
-                        pendingRestorePreview = null
-                        pendingRestoreFile = null
-                        pendingRestoreUri = null
+                            when (restoreResult) {
+                                is LocalBackupService.RestoreResult.Success -> {
+                                    // Caches and page previews still hold the old data
+                                    PostRestore.invalidateCachesAndRestart(context)
+                                }
+                                is LocalBackupService.RestoreResult.Error -> {
+                                    currentPhase = BackupDialogPhase.Error("Restore failed: ${restoreResult.message}")
+                                }
+                            }
+                        } finally {
+                            if (deleteAfter) file?.delete()
+                        }
                     }
                 }
             },
             onCancel = {
-                showLocalRestoreConfirmation = false
-                pendingRestorePreview = null
-                pendingRestoreFile = null
-                pendingRestoreUri = null
+                clearPendingRestore()
             }
         )
     }
@@ -1493,11 +1513,7 @@ private fun StorageSummaryRow(
         )
 
         if (isLoading) {
-            CircularProgressIndicator(
-                modifier = Modifier.size(14.dp),
-                color = EInkTheme.Colors.primary,
-                strokeWidth = 2.dp
-            )
+            com.bsplan.app.ui.components.EinkLoadingDotsInline(color = EInkTheme.Colors.primary)
         } else if (storageInfo != null) {
             Text(
                 text = "${storageInfo.memoPagesCount} pages, ${storageInfo.strokesCount} strokes, ${storageInfo.tasksCount} tasks, ${storageInfo.eventsCount} events",
@@ -1992,11 +2008,7 @@ private fun CloudBackupFlowContent(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            color = EInkTheme.Colors.primary,
-                            strokeWidth = 2.dp
-                        )
+                        com.bsplan.app.ui.components.EinkLoadingDotsInline(color = EInkTheme.Colors.primary)
                         Text(
                             text = "Backing up...",
                             fontSize = EInkTheme.Typography.bodyMedium,
@@ -2081,11 +2093,7 @@ private fun CloudRestoreFlowContent(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (isRestoreInProgress) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(14.dp),
-                            color = EInkTheme.Colors.primary,
-                            strokeWidth = 2.dp
-                        )
+                        com.bsplan.app.ui.components.EinkLoadingDotsInline(color = EInkTheme.Colors.primary)
                     } else if (restoreStatus.startsWith("\u2713")) {
                         Icon(
                             Icons.Default.Check,
@@ -2111,11 +2119,7 @@ private fun CloudRestoreFlowContent(
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(20.dp),
-                        color = EInkTheme.Colors.primary,
-                        strokeWidth = 2.dp
-                    )
+                    com.bsplan.app.ui.components.EinkLoadingDotsInline(color = EInkTheme.Colors.primary)
                     Spacer(modifier = Modifier.size(8.dp))
                     Text(
                         text = "Loading backups...",

@@ -32,6 +32,9 @@ class DictionaryLoader(private val context: Context) {
         private const val BASE_PATH = "classification"
         private const val DEFAULT_LANGUAGE = "en"
         private const val SHARED_PATH = "$BASE_PATH/shared"
+
+        // Process-wide cache so every SemanticGeniusService / DomainIntentClassifier reuses one parsed copy
+        private val dictionaryCache = java.util.concurrent.ConcurrentHashMap<String, LanguageDictionaries>()
     }
 
     private val json = Json {
@@ -41,17 +44,18 @@ class DictionaryLoader(private val context: Context) {
 
     /**
      * Load complete dictionary set for a language.
-     * Falls back to English for missing files.
+     * Falls back to English for missing files. Cached process-wide per resolved language.
      */
     fun loadDictionaries(language: String): LanguageDictionaries {
         val langPath = if (languageExists(language)) language else DEFAULT_LANGUAGE
-
-        return LanguageDictionaries(
-            language = langPath,
-            domains = loadDomains(langPath),
-            intents = loadIntents(langPath),
-            structurePatterns = loadSharedStructure()
-        )
+        return dictionaryCache.computeIfAbsent(langPath) { resolvedLang ->
+            LanguageDictionaries(
+                language = resolvedLang,
+                domains = loadDomains(resolvedLang),
+                intents = loadIntents(resolvedLang),
+                structurePatterns = loadSharedStructure()
+            )
+        }
     }
 
     private fun languageExists(language: String): Boolean {

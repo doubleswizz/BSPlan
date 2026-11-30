@@ -697,7 +697,8 @@ private fun QuickWritePlannerPopup(
                         Text("Cancel", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = EInkTheme.Colors.primary)
                     }
 
-                    val canSave = recognizedTitle.isNotBlank() || completedStrokes.isNotEmpty()
+                    var isSaving by remember { mutableStateOf(false) }
+                    val canSave = !isSaving && (recognizedTitle.isNotBlank() || completedStrokes.isNotEmpty())
                     Box(
                         modifier = Modifier
                             .height(44.dp)
@@ -707,67 +708,75 @@ private fun QuickWritePlannerPopup(
                             )
                             .noRippleClickable {
                                 if (!canSave) return@noRippleClickable
+                                isSaving = true
                                 scope.launch {
-                                    if (completedStrokes.isNotEmpty() && strokeRevision != lastRecognizedRevision) {
-                                        runHandwritingRecognition()
-                                    }
-                                    val finalTitle = recognizedTitle.trim().ifBlank {
-                                        if (request.type == QuickWriteType.Event) "New Event" else "Handwritten task"
-                                    }
+                                    try {
+                                        if (completedStrokes.isNotEmpty() && strokeRevision != lastRecognizedRevision) {
+                                            runHandwritingRecognition()
+                                        }
+                                        val finalTitle = recognizedTitle.trim().ifBlank {
+                                            if (request.type == QuickWriteType.Event) "New Event" else "Handwritten task"
+                                        }
 
-                                    if (request.type == QuickWriteType.Event) {
-                                        EventTargets.select(selectedTarget)
-                                        val draft = EventDraft(
-                                            calendarId = selectedTarget.calendar?.id ?: "primary",
-                                            title = finalTitle,
-                                            date = targetDate,
-                                            startHour = startHour,
-                                            startMinute = startMinute,
-                                            endHour = if (isAllDay) null else endHour,
-                                            endMinute = if (isAllDay) null else endMinute,
-                                            isAllDay = isAllDay,
-                                            location = null,
-                                            description = null,
-                                            attendees = null,
-                                            syncEnabled = selectedTarget.syncEnabled,
-                                            syncProviderId = selectedTarget.calendar?.providerId,
-                                            syncAccountId = selectedTarget.calendar?.accountId,
-                                            localCalendarId = selectedTarget.localCalendarId
-                                        )
-                                        EventDraftSaver.create(
-                                            viewModel = eventsViewModel,
-                                            draft = draft,
-                                            successText = "Event saved: $finalTitle"
-                                        ) {
-                                            closeSafely()
-                                        }
-                                    } else {
-                                        val canvasH = GlobalAppSettings.tasksCanvasHeight.takeIf { it > 0f } ?: 1200f
-                                        val allocated = withContext(Dispatchers.IO) {
-                                            SlotAllocator.allocateSingle(
+                                        if (request.type == QuickWriteType.Event) {
+                                            EventTargets.select(selectedTarget)
+                                            val draft = EventDraft(
+                                                calendarId = selectedTarget.calendar?.id ?: "primary",
+                                                title = finalTitle,
                                                 date = targetDate,
-                                                canvasHeight = canvasH,
-                                                taskRepository = taskRepository,
-                                                startPageIndex = 0
+                                                startHour = startHour,
+                                                startMinute = startMinute,
+                                                endHour = if (isAllDay) null else endHour,
+                                                endMinute = if (isAllDay) null else endMinute,
+                                                isAllDay = isAllDay,
+                                                location = null,
+                                                description = null,
+                                                attendees = null,
+                                                syncEnabled = selectedTarget.syncEnabled,
+                                                syncProviderId = selectedTarget.calendar?.providerId,
+                                                syncAccountId = selectedTarget.calendar?.accountId,
+                                                localCalendarId = selectedTarget.localCalendarId
                                             )
-                                        }
-                                        if (allocated != null) {
-                                            withContext(Dispatchers.IO) {
-                                                taskRepository.setTypedText(allocated.task.id, finalTitle)
-                                                if (taskPriority.isNotBlank()) {
-                                                    taskRepository.setPriority(allocated.task.id, taskPriority, canvasH)
-                                                }
+                                            EventDraftSaver.create(
+                                                viewModel = eventsViewModel,
+                                                draft = draft,
+                                                successText = "Event saved: $finalTitle",
+                                                onFailed = { isSaving = false }
+                                            ) {
+                                                closeSafely()
                                             }
-                                            MainScreenRequests.request(MainScreenRequest.ReloadTasks)
-                                            SnackState.globalSnackFlow.tryEmit(
-                                                SnackConf(text = "Task saved: $finalTitle", duration = SnackConf.DURATION_QUICK)
-                                            )
-                                            closeSafely()
                                         } else {
-                                            SnackState.globalSnackFlow.tryEmit(
-                                                SnackConf(text = "No available task slots on $targetDate", duration = SnackConf.DURATION_ERROR)
-                                            )
+                                            val canvasH = GlobalAppSettings.tasksCanvasHeight.takeIf { it > 0f } ?: 1200f
+                                            val allocated = withContext(Dispatchers.IO) {
+                                                SlotAllocator.allocateSingle(
+                                                    date = targetDate,
+                                                    canvasHeight = canvasH,
+                                                    taskRepository = taskRepository,
+                                                    startPageIndex = 0
+                                                )
+                                            }
+                                            if (allocated != null) {
+                                                withContext(Dispatchers.IO) {
+                                                    taskRepository.setTypedText(allocated.task.id, finalTitle)
+                                                    if (taskPriority.isNotBlank()) {
+                                                        taskRepository.setPriority(allocated.task.id, taskPriority, canvasH)
+                                                    }
+                                                }
+                                                MainScreenRequests.request(MainScreenRequest.ReloadTasks)
+                                                SnackState.globalSnackFlow.tryEmit(
+                                                    SnackConf(text = "Task saved: $finalTitle", duration = SnackConf.DURATION_QUICK)
+                                                )
+                                                closeSafely()
+                                            } else {
+                                                isSaving = false
+                                                SnackState.globalSnackFlow.tryEmit(
+                                                    SnackConf(text = "No available task slots on $targetDate", duration = SnackConf.DURATION_ERROR)
+                                                )
+                                            }
                                         }
+                                    } catch (e: Exception) {
+                                        isSaving = false
+                                        throw e
                                     }
                                 }
                             }
@@ -775,7 +784,7 @@ private fun QuickWritePlannerPopup(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = if (request.type == QuickWriteType.Event) "Save Event" else "Save Task",
+                            text = if (isSaving) "Saving..." else if (request.type == QuickWriteType.Event) "Save Event" else "Save Task",
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Bold,
                             color = Color.White
@@ -828,20 +837,30 @@ private fun parseNaturalEventString(
     currentAllDay: Boolean
 ): ParsedQuickWriteEvent {
     val rangeRegex = Regex(
-        """\b(\d{1,2})(?::(\d{2}))?\s*([aApP][mM]?)?\s*[-–to]+\s*(\d{1,2})(?::(\d{2}))?\s*([aApP][mM]?)\b"""
+        """\b(\d{1,2})(?::(\d{2}))?\s*([aApP]\.?[mM]?\.?)?\s*(?:[-–]|\bto\b)\s*(\d{1,2})(?::(\d{2}))?\s*([aApP]\.?[mM]?\.?)?\b""",
+        RegexOption.IGNORE_CASE
     )
-    val rangeMatch = rangeRegex.find(rawText)
+    val rangeMatch = rangeRegex.find(rawText)?.takeIf { m ->
+        m.groupValues[3].isNotBlank() ||
+            m.groupValues[6].isNotBlank() ||
+            (m.groupValues[2].isNotBlank() && m.groupValues[5].isNotBlank())
+    }
     if (rangeMatch != null) {
         val h1Raw = rangeMatch.groupValues[1].toIntOrNull() ?: currentStartH
         val m1 = rangeMatch.groupValues[2].toIntOrNull() ?: 0
-        val mer1 = rangeMatch.groupValues[3].lowercase(Locale.US)
+        val mer1 = rangeMatch.groupValues[3].replace(".", "").lowercase(Locale.US)
         val h2Raw = rangeMatch.groupValues[4].toIntOrNull() ?: currentEndH
         val m2 = rangeMatch.groupValues[5].toIntOrNull() ?: 0
-        val mer2 = rangeMatch.groupValues[6].lowercase(Locale.US)
+        val mer2 = rangeMatch.groupValues[6].replace(".", "").lowercase(Locale.US)
 
-        val effectiveMer1 = mer1.ifEmpty { mer2 }
+        val effectiveMer1 = when {
+            mer1.isNotEmpty() -> mer1
+            mer2.startsWith("p") && h1Raw in 1..11 && h2Raw in 1..11 && h1Raw > h2Raw -> "am" // "11 - 1pm" -> 11am-1pm
+            else -> mer2
+        }
+        val effectiveMer2 = mer2.ifEmpty { mer1 }
         val startH = to24Hour(h1Raw, effectiveMer1)
-        val endH = to24Hour(h2Raw, mer2)
+        val endH = to24Hour(h2Raw, effectiveMer2)
         val stripped = rawText.removeRange(rangeMatch.range).replace(Regex("\\s+"), " ").trim(' ', '-', ',', '@')
         return ParsedQuickWriteEvent(
             cleanTitle = stripped.ifBlank { rawText.trim() },
@@ -853,12 +872,27 @@ private fun parseNaturalEventString(
         )
     }
 
-    val singleTimeRegex = Regex("""(?:\bat\s+)?\b(\d{1,2})(?::(\d{2}))?\s*([aApP][mM]?)\b""")
+    val namedTimeRegex = Regex("""(?:\bat\s+)?\b(noon|midnight)\b""", RegexOption.IGNORE_CASE)
+    val namedMatch = namedTimeRegex.find(rawText)
+    if (namedMatch != null) {
+        val startH = if (namedMatch.groupValues[1].equals("noon", ignoreCase = true)) 12 else 0
+        val stripped = rawText.removeRange(namedMatch.range).replace(Regex("\\s+"), " ").trim(' ', '-', ',', '@')
+        return ParsedQuickWriteEvent(
+            cleanTitle = stripped.ifBlank { rawText.trim() },
+            isAllDay = false,
+            startHour = startH,
+            startMinute = 0,
+            endHour = (startH + 1) % 24,
+            endMinute = 0
+        )
+    }
+
+    val singleTimeRegex = Regex("""(?:\bat\s+)?\b(\d{1,2})(?::(\d{2}))?\s*([aApP]\.?[mM]?\.?)\b""")
     val singleMatch = singleTimeRegex.find(rawText)
     if (singleMatch != null) {
         val hRaw = singleMatch.groupValues[1].toIntOrNull() ?: currentStartH
         val m = singleMatch.groupValues[2].toIntOrNull() ?: 0
-        val mer = singleMatch.groupValues[3].lowercase(Locale.US)
+        val mer = singleMatch.groupValues[3].replace(".", "").lowercase(Locale.US)
         val startH = to24Hour(hRaw, mer)
         val endTotal = (startH * 60 + m + 60) % 1440
         val stripped = rawText.removeRange(singleMatch.range).replace(Regex("\\s+"), " ").trim(' ', '-', ',', '@')
@@ -867,6 +901,23 @@ private fun parseNaturalEventString(
             isAllDay = false,
             startHour = startH,
             startMinute = m.coerceIn(0, 59),
+            endHour = endTotal / 60,
+            endMinute = endTotal % 60
+        )
+    }
+
+    val single24hRegex = Regex("""(?:\bat\s+)?\b([01]?\d|2[0-3]):([0-5]\d)\b""")
+    val match24h = single24hRegex.find(rawText)
+    if (match24h != null) {
+        val startH = (match24h.groupValues[1].toIntOrNull() ?: currentStartH).coerceIn(0, 23)
+        val m = (match24h.groupValues[2].toIntOrNull() ?: 0).coerceIn(0, 59)
+        val endTotal = (startH * 60 + m + 60) % 1440
+        val stripped = rawText.removeRange(match24h.range).replace(Regex("\\s+"), " ").trim(' ', '-', ',', '@')
+        return ParsedQuickWriteEvent(
+            cleanTitle = stripped.ifBlank { rawText.trim() },
+            isAllDay = false,
+            startHour = startH,
+            startMinute = m,
             endHour = endTotal / 60,
             endMinute = endTotal % 60
         )

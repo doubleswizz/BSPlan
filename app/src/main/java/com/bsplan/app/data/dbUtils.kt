@@ -16,6 +16,10 @@ import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
 
+@Volatile
+private var cachedDbDir: File? = null
+private val dbDirLock = Any()
+
 /**
  * Returns the database directory in internal app storage.
  * This location does NOT require MANAGE_EXTERNAL_STORAGE permission.
@@ -24,27 +28,79 @@ import java.io.FileOutputStream
  * Automatically migrates the legacy database directory (`booxdaydb`) on first run.
  */
 fun getDbDir(context: Context): File {
-    val dbDir = File(context.filesDir, "bsplandb")
-    val legacyDir = File(context.filesDir, "booxdaydb")
-    if (legacyDir.exists() && (!dbDir.exists() || !File(dbDir, "app_database").exists())) {
-        try {
-            if (!dbDir.exists() && legacyDir.renameTo(dbDir)) {
-                return dbDir
-            }
-            if (!dbDir.exists()) dbDir.mkdirs()
-            if (legacyDir.copyRecursively(dbDir, overwrite = true)) {
-                legacyDir.deleteRecursively()
-            }
-        } catch (e: Exception) {
-            Log.w("dbUtils", "Legacy DB dir migration fallback triggered: ${e.message}")
-            if (!dbDir.exists()) dbDir.mkdirs()
-            return legacyDir
+    val filesDir = context.applicationContext.filesDir
+    val expectedDir = File(filesDir, "bsplandb")
+    cachedDbDir?.let { cached ->
+        if (cached == expectedDir && cached.exists()) return cached
+    }
+    synchronized(dbDirLock) {
+        cachedDbDir?.let { cached ->
+            if (cached == expectedDir && cached.exists()) return cached
         }
+        val dbDir = expectedDir
+        val legacyDir = File(filesDir, "booxdaydb")
+        val stagingDir = File(filesDir, "bsplandb.migrating")
+        if (stagingDir.exists() && !dbDir.exists()) {
+            // Interrupted copy from an earlier run; clean up incomplete staging directory
+            stagingDir.deleteRecursively()
+        }
+        if (legacyDir.exists() && (!dbDir.exists() || !File(dbDir, "app_database").exists())) {
+            try {
+                if (!dbDir.exists() && legacyDir.renameTo(dbDir)) {
+                    cachedDbDir = dbDir
+                    return dbDir
+                }
+                if (stagingDir.exists()) stagingDir.deleteRecursively()
+                stagingDir.mkdirs()
+                if (legacyDir.copyRecursively(stagingDir, overwrite = true)) {
+                    if (dbDir.exists()) {
+                        // Target exists without app_database; merge staged files atomically
+                        stagingDir.copyRecursively(dbDir, overwrite = true)
+                        stagingDir.deleteRecursively()
+                    } else if (!stagingDir.renameTo(dbDir)) {
+                        stagingDir.copyRecursively(dbDir, overwrite = true)
+                        stagingDir.deleteRecursively()
+                    }
+                    if (File(dbDir, "app_database").exists() || !File(legacyDir, "app_database").exists()) {
+                        legacyDir.deleteRecursively()
+                    }
+                } else {
+                    stagingDir.deleteRecursively()
+                }
+            } catch (e: Exception) {
+                Log.w("dbUtils", "Legacy DB dir migration fallback triggered: ${e.message}")
+                stagingDir.deleteRecursively()
+                if (!dbDir.exists()) dbDir.mkdirs()
+                return legacyDir
+            }
+        }
+        if (!dbDir.exists()) {
+            dbDir.mkdirs()
+        }
+        cachedDbDir = dbDir
+        return dbDir
     }
-    if (!dbDir.exists()) {
-        dbDir.mkdirs()
+}
+
+/**
+ * Deletes stale temporary JSON backups left in internal storage (`bsplandb/backups/`).
+ * Safe to invoke on background IO at app startup.
+ */
+fun cleanupStaleLocalBackups(context: Context, maxAgeMs: Long = 24L * 60 * 60 * 1000) {
+    try {
+        val backupDir = File(getDbDir(context), "backups")
+        if (!backupDir.exists() || !backupDir.isDirectory) return
+        val cutoff = System.currentTimeMillis() - maxAgeMs
+        backupDir.listFiles()?.forEach { file ->
+            if (file.isFile && (file.name.endsWith(".part") || file.lastModified() < cutoff)) {
+                if (file.delete()) {
+                    Log.d("dbUtils", "Cleaned stale local backup artifact: ${file.name}")
+                }
+            }
+        }
+    } catch (e: Exception) {
+        Log.w("dbUtils", "Failed to clean stale local backups: ${e.message}")
     }
-    return dbDir
 }
 
 fun ensureImagesFolder(context: Context): File {

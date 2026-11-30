@@ -103,7 +103,7 @@ class TaskTextExtractor private constructor(
         TaskSemanticBridge.create(context, scope)
     }
     private val ocrRepository: UnifiedOcrRepository by lazy { UnifiedOcrRepository(context) }
-    private val quotaManager: OcrQuotaManager by lazy { OcrQuotaManager(context) }
+    private val pendingPageMap = java.util.concurrent.ConcurrentHashMap<String, Float>()
 
     init {
         startProcessingLoop()
@@ -122,6 +122,7 @@ class TaskTextExtractor private constructor(
             val isTask = taskDao.isTaskPage(pageId) > 0
             if (isTask) {
                 Log.d(TAG, "Task page changed: $pageId")
+                pendingPageMap[pageId] = density
                 pendingPages.tryEmit(pageId to density)
             }
         }
@@ -260,16 +261,7 @@ class TaskTextExtractor private constructor(
             var skippedQuota = 0
 
             for (page in unconverted) {
-                // Check if this is truly a new page (not previously indexed)
                 val isNewPage = ocrRepository.isNewPage(OcrSource.TASK, page.date, page.pageId)
-
-                // Only check quota for new pages (re-processing doesn't consume quota)
-                if (isNewPage && !quotaManager.canIndexNewPage(OcrSource.TASK)) {
-                    skippedQuota = unconverted.size - processedCount
-                    Log.d(TAG, "Monthly budget exhausted, stopping batch ($skippedQuota pages remaining)")
-                    break
-                }
-
                 try {
                     processPageInternal(page.pageId, density, isNewPage = isNewPage)
                     processedCount++
@@ -278,8 +270,7 @@ class TaskTextExtractor private constructor(
                 }
             }
 
-            Log.i(TAG, "Batch processing complete: $processedCount processed" +
-                    if (skippedQuota > 0) ", $skippedQuota skipped (quota)" else "")
+            Log.i(TAG, "Batch processing complete: $processedCount processed")
 
         } finally {
             batchProcessingInProgress.set(false)
@@ -292,11 +283,15 @@ class TaskTextExtractor private constructor(
 
     @OptIn(FlowPreview::class)
     private fun startProcessingLoop() {
-        scope.launch {
+        scope.launch(Dispatchers.IO) {
             pendingPages
                 .debounce(DEBOUNCE_MS)  // Wait 500ms after last change
-                .collect { (pageId, density) ->
-                    processPage(pageId, density)
+                .collect {
+                    val batch = pendingPageMap.entries.map { it.key to it.value }
+                    batch.forEach { (id, d) -> pendingPageMap.remove(id, d) }
+                    for ((pageId, density) in batch) {
+                        processPage(pageId, density)
+                    }
                 }
         }
     }
@@ -376,12 +371,6 @@ class TaskTextExtractor private constructor(
             Log.i(TAG, "Extracted ${nonEmptyResults.size} slots with text, bridging to semantic pipeline")
             val bridged = taskSemanticBridge.processResults(pageId, results)
             if (awaitWords) bridged.join()
-
-            // Track quota for new pages
-            if (isNewPage) {
-                quotaManager.recordNewPageIndexed(OcrSource.TASK)
-                Log.d(TAG, "Quota: recorded new Task page indexed")
-            }
         } else {
             Log.d(TAG, "No text extracted from $pageId")
             // T10 (Oct 2026): once all ink on the page is erased, drop the old recognized text

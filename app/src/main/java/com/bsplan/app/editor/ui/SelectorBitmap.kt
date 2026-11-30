@@ -149,6 +149,11 @@ fun SelectedBitmap(
                                 },
                                 onDragEnd = {
                                     selectionState.activeResizeHandle = ResizeHandle.NONE
+                                    selectionState.finishImageResize(controlTower.page)
+                                },
+                                onDragCancel = {
+                                    selectionState.activeResizeHandle = ResizeHandle.NONE
+                                    selectionState.finishImageResize(controlTower.page)
                                 },
                                 onDrag = { change, dragAmount ->
                                     change.consume()

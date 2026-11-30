@@ -26,30 +26,21 @@ android {
         minSdk 31
         targetSdk 35
 
-        versionCode 80
-        versionName '1.0.80'
+        versionCode 81
+        versionName '1.0.81'
         if (project.hasProperty('IS_NEXT') && project.IS_NEXT.toBoolean()) {
-            def timestamp = new Date().format('dd.MM.YYYY-HH:mm')
+            def timestamp = new Date().format('dd.MM.yyyy-HH:mm')
             versionName = "${versionName}-next-${timestamp}"
         }
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
-        vectorDrawables {
-            useSupportLibrary true
-        }
+        resourceConfigurations += ['en']
         // Only include arm64-v8a native libraries (Boox tablets are all arm64)
-        // This reduces APK size by ~90MB by excluding x86, x86_64, armeabi-v7a
         ndk {
             abiFilters 'arm64-v8a'
         }
         ksp {
             arg('room.schemaLocation', "$projectDir/schemas")
-        }
-        javaCompileOptions {
-            annotationProcessorOptions {
-                arguments = ["room.schemaLocation":
-                                     "$projectDir/schemas".toString()]
-            }
         }
     }
 
@@ -145,9 +136,6 @@ android {
         compose true
         buildConfig true
     }
-    composeOptions {
-        kotlinCompilerExtensionVersion compose_version
-    }
     packagingOptions {
 
         resources {
@@ -159,13 +147,17 @@ android {
             excludes += 'META-INF/NOTICE'
             excludes += 'META-INF/NOTICE.txt'
             excludes += 'META-INF/notice.txt'
+            // Coroutines debug agent metadata and desktop-only lz4-java natives (Android uses Java LZ4 path)
+            excludes += 'DebugProbesKt.bin'
+            excludes += 'net/jpountz/util/darwin/**'
+            excludes += 'net/jpountz/util/win32/**'
+            excludes += 'net/jpountz/util/linux/**'
+            excludes += 'mozilla/public-suffix-list.txt'
         }
         jniLibs {
             // BOOX's SDK includes a link-time INPUT script, not a loadable runtime library.
             // Match OnyxPenDemo: keep libc++_shared.so and exclude this linker-only file.
             excludes += ['**/libc++.so']
-            // The migrated wrappers load neopen_jni. The old bundled neo_pen is
-            // unused and has 4 KB ELF alignment; retain it in source for rollback only.
             excludes += ['**/libneo_pen.so']
             pickFirsts += ['**/libc++_shared.so']
         }
@@ -193,7 +185,6 @@ android {
 dependencies {
 
     implementation 'androidx.core:core-ktx:1.17.0'
-    implementation 'androidx.core:core-splashscreen:1.0.1'
     implementation "androidx.compose.ui:ui:$compose_version"
     implementation "androidx.compose.material:material:$compose_version"
     implementation "androidx.compose.ui:ui-tooling-preview:$compose_version"
@@ -247,16 +238,12 @@ dependencies {
 
     implementation "androidx.room:room-runtime:$room_version"
     implementation "androidx.room:room-ktx:$room_version"
-    annotationProcessor "androidx.room:room-compiler:$room_version"
     ksp "androidx.room:room-compiler:$room_version"
 
     // For testing:
-    implementation "androidx.room:room-testing-android:$room_version"
+    androidTestImplementation "androidx.room:room-testing-android:$room_version"
     testImplementation "androidx.room:room-testing:$room_version"
     testImplementation "androidx.arch.core:core-testing:2.2.0"
-
-    implementation "io.coil-kt:coil-compose:2.7.0"
-
 
     implementation 'com.aventrix.jnanoid:jnanoid:2.0.0'
 
@@ -294,15 +281,6 @@ dependencies {
         exclude group: 'org.apache.httpcomponents'
     }
 
-    // CalDAV calendars and tasks (plan stage 3, owner decision 20, checked in throwaway builds on
-    // 30 Oct 2026): dav4jvm 2.2.1 is the last on OkHttp without raising the app's Kotlin; ical4j 3.x
-    // because 4.x references java.time.zone.ZoneRulesProvider, missing on Android. xpp3 clashes with
-    // Android's own XmlPullParser in R8 (DAVx5 excludes it too).
-    implementation('com.github.bitfireAT:dav4jvm:2.2.1') {
-        exclude group: 'org.ogce', module: 'xpp3'
-    }
-    implementation 'org.mnode.ical4j:ical4j:3.2.19'
-
     // Encrypted credential storage
     implementation 'androidx.security:security-crypto:1.1.0-alpha06'
 
@@ -312,41 +290,17 @@ dependencies {
     testImplementation "androidx.work:work-testing:$work_version"
 
     implementation 'br.com.devsrsouza.compose.icons.android:feather:1.0.0'
-    // REMOVED: klaxon - not used anywhere in codebase (using kotlinx-serialization instead)
-    // implementation "com.beust:klaxon:5.6"
 
-    //noinspection GradleDynamicVersion
-
-    // For xopp file format
-    implementation("org.apache.commons:commons-compress:1.28.0") // GZip support
     // LZ4 support. Phase 3 (Oct 2026): maintained fork (org.lz4 1.8.0 has CVE-2025-12183 and
     // CVE-2025-66566); same net.jpountz.lz4 API and block format
     implementation("at.yawk.lz4:lz4-java:1.10.1")
-    implementation "org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0"
-
-    // for PDF support:
-    implementation("com.artifex.mupdf:fitz:1.26.10")
 
     // Networking and JSON serialization
-    implementation "com.squareup.retrofit2:retrofit:2.9.0"
-    implementation "com.squareup.retrofit2:converter-gson:2.9.0"
-    implementation "com.squareup.okhttp3:okhttp:4.11.0"
-    implementation "com.squareup.okhttp3:logging-interceptor:4.11.0"
+    implementation "com.squareup.okhttp3:okhttp:4.12.0"
     implementation "com.google.code.gson:gson:2.10.1"
 
-    // Markwon for markdown rendering (AI text output)
+    // Markwon for markdown rendering
     implementation "io.noties.markwon:core:4.6.2"
-
-    // MSAL for Microsoft Outlook/Office365 authentication
-    // Phase 3 (Oct 2026): pinned (was 5.+, which resolved to 5.10.2)
-    implementation("com.microsoft.identity.client:msal:5.10.2") {
-        exclude group: 'com.microsoft.device.display', module: 'display-mask'
-    }
-
-
-    // implementation 'org.joda:joda-convert:3.0.1'
-    // optional dependency of joda-convert:
-    // implementation 'org.threeten:threetenbp:1.7.2'
 }
 
 tasks.register('printVersionName') {

@@ -140,11 +140,7 @@ fun CloudBackupCard(
                 ) {
                     when {
                         isLoading -> {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(14.dp),
-                                color = EInkTheme.Colors.primary,
-                                strokeWidth = 2.dp
-                            )
+                            EinkLoadingDotsInline(color = EInkTheme.Colors.primary)
                         }
                         isSuccess -> {
                             Icon(
@@ -522,11 +518,7 @@ private fun BackupNowButton(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(16.dp),
-                    color = EInkTheme.Colors.primary,
-                    strokeWidth = 2.dp
-                )
+                EinkLoadingDotsInline(color = EInkTheme.Colors.primary)
                 Text(
                     text = "Backing up...",
                     fontSize = EInkTheme.Typography.bodyMedium,

@@ -1,8 +1,10 @@
 package com.bsplan.app.editor.drawing
 
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import com.bsplan.app.data.datastore.GlobalAppSettings
@@ -158,22 +160,84 @@ object MonthPlannerCanvasRenderer {
         return runCatching { Color.parseColor(colorHex) }.getOrNull()
     }
 
+    private data class MonthBgCacheKey(
+        val width: Int,
+        val height: Int,
+        val grid: MonthGridModel?,
+        val fallbackYear: Int,
+        val fallbackMonth: Int,
+        val firstDayOfWeek: com.bsplan.app.data.datastore.AppSettings.FirstDayOfWeek
+    )
+
+    private val cacheLock = Any()
+    private var cachedKey: MonthBgCacheKey? = null
+    private var cachedBitmap: Bitmap? = null
+
+    fun clearCache() {
+        synchronized(cacheLock) {
+            cachedBitmap?.takeIf { !it.isRecycled }?.recycle()
+            cachedBitmap = null
+            cachedKey = null
+        }
+    }
+
     fun drawMonthPlannerBg(canvas: Canvas) {
+        val w = canvas.width
+        val h = canvas.height
+        if (w <= 0 || h <= WEEKDAY_HEADER_HEIGHT_PX.toInt()) {
+            canvas.drawColor(Color.WHITE)
+            return
+        }
+
+        val grid: MonthGridModel? = MonthPlannerGridState.currentGrid
+        val now = LocalDate.now()
+        val fallbackYear = if (grid == null) PlannerNavigationState.savedViewingYear ?: now.year else 0
+        val fallbackMonth = if (grid == null) PlannerNavigationState.savedViewingMonthZeroBased ?: (now.monthValue - 1) else 0
+        val firstDay = GlobalAppSettings.current.firstDayOfWeek
+        val key = MonthBgCacheKey(w, h, grid, fallbackYear, fallbackMonth, firstDay)
+
+        synchronized(cacheLock) {
+            var bmp = cachedBitmap
+            if (bmp == null || bmp.isRecycled || cachedKey != key) {
+                val target = if (bmp != null && !bmp.isRecycled && bmp.width == w && bmp.height == h && bmp.isMutable) {
+                    bmp
+                } else {
+                    bmp?.takeIf { !it.isRecycled }?.recycle()
+                    Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                }
+                drawMonthPlannerBgUncached(Canvas(target), grid, fallbackYear, fallbackMonth, firstDay)
+                cachedBitmap = target
+                cachedKey = key
+                bmp = target
+            }
+
+            val clip = canvas.clipBounds
+            if (!clip.isEmpty && clip.left >= 0 && clip.top >= 0 && clip.right <= w && clip.bottom <= h) {
+                canvas.drawBitmap(bmp, clip, clip, null)
+            } else {
+                canvas.drawBitmap(bmp, 0f, 0f, null)
+            }
+        }
+    }
+
+    private fun drawMonthPlannerBgUncached(
+        canvas: Canvas,
+        grid: MonthGridModel?,
+        fallbackYear: Int,
+        fallbackMonth: Int,
+        firstDayOfWeek: com.bsplan.app.data.datastore.AppSettings.FirstDayOfWeek
+    ) {
         val width = canvas.width.toFloat()
         val height = canvas.height.toFloat()
         canvas.drawColor(Color.WHITE)
 
         if (width <= 0f || height <= WEEKDAY_HEADER_HEIGHT_PX) return
 
-        val grid: MonthGridModel? = MonthPlannerGridState.currentGrid
         val fallbackLayout = if (grid == null) {
-            val now = LocalDate.now()
-            val year = PlannerNavigationState.savedViewingYear ?: now.year
-            val monthZeroBased = PlannerNavigationState.savedViewingMonthZeroBased ?: (now.monthValue - 1)
             MonthPlannerGridState.computeGridLayout(
-                year = year,
-                monthZeroBased = monthZeroBased,
-                firstDayOfWeek = GlobalAppSettings.current.firstDayOfWeek
+                year = fallbackYear,
+                monthZeroBased = fallbackMonth,
+                firstDayOfWeek = firstDayOfWeek
             )
         } else {
             null

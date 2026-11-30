@@ -9,7 +9,6 @@ import com.bsplan.app.io.ExportEngine
 import com.bsplan.app.io.ExportFolders
 import com.bsplan.app.io.ExportOutcome
 import com.bsplan.app.io.ExportTarget
-import com.bsplan.app.ocr.IndexingStatus
 import com.bsplan.app.today.DayDigest
 import com.bsplan.app.today.DayDigestLoader
 import com.bsplan.app.utils.TaggedLog
@@ -50,7 +49,7 @@ object MarkdownExport {
                 if (shown.isEmpty()) return@forEachIndexed
                 val images = if (pageImages) writeImages(app, folder, digest) else emptyMap()
                 val block = DailyNoteMarkdown.block(
-                    digest, use24Hour, memoWaitReason = IndexingStatus.waitingFor.value, pageImages = images
+                    digest, use24Hour, memoWaitReason = null, pageImages = images
                 )
                 val name = DailyNoteMarkdown.fileName(digest)
                 DailyNoteWriter.writeTo(app, folder, name) { existing ->

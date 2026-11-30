@@ -184,9 +184,10 @@ class EditorState(
     fun closeAllMenus() = menuStates.closeAll()
 
     fun checkForSelectionsAndMenus() {
-        val shouldBeDrawing = !menuStates.anyMenuOpen && !selectionState.isNonEmpty()
+        val textBoxActive = textBoxState.selectedTextBox != null || textBoxState.editingTextBox != null
+        val shouldBeDrawing = !menuStates.anyMenuOpen && !selectionState.isNonEmpty() && !textBoxActive
         if (isDrawing != shouldBeDrawing) {
-            log.d("Drawing state should be: $shouldBeDrawing (menus open: ${menuStates.anyMenuOpen}, selection active: ${selectionState.isNonEmpty()})")
+            log.d("Drawing state should be: $shouldBeDrawing (menus open: ${menuStates.anyMenuOpen}, selection active: ${selectionState.isNonEmpty()}, textBox active: $textBoxActive)")
             isDrawing = shouldBeDrawing
         }
     }

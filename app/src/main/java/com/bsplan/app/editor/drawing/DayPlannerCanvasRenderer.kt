@@ -1,5 +1,6 @@
 package com.bsplan.app.editor.drawing
 
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -151,15 +152,67 @@ object DayPlannerCanvasRenderer {
         return runCatching { Color.parseColor(colorHex) }.getOrNull()
     }
 
+    private data class DayBgCacheKey(
+        val width: Int,
+        val height: Int,
+        val model: DayPlannerModel?,
+        val isTuesday: Boolean
+    )
+
+    private val cacheLock = Any()
+    private var cachedKey: DayBgCacheKey? = null
+    private var cachedBitmap: Bitmap? = null
+
+    fun clearCache() {
+        synchronized(cacheLock) {
+            cachedBitmap?.takeIf { !it.isRecycled }?.recycle()
+            cachedBitmap = null
+            cachedKey = null
+        }
+    }
+
     fun drawDayPlannerBg(canvas: Canvas) {
+        val w = canvas.width
+        val h = canvas.height
+        if (w <= 0 || h <= 200) {
+            canvas.drawColor(Color.WHITE)
+            return
+        }
+
+        val model: DayPlannerModel? = DayPlannerState.currentDayModel
+        val isTuesday = model?.isTuesday ?: (LocalDate.now().dayOfWeek == DayOfWeek.TUESDAY)
+        val key = DayBgCacheKey(w, h, model, isTuesday)
+
+        synchronized(cacheLock) {
+            var bmp = cachedBitmap
+            if (bmp == null || bmp.isRecycled || cachedKey != key) {
+                val target = if (bmp != null && !bmp.isRecycled && bmp.width == w && bmp.height == h && bmp.isMutable) {
+                    bmp
+                } else {
+                    bmp?.takeIf { !it.isRecycled }?.recycle()
+                    Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                }
+                drawDayPlannerBgUncached(Canvas(target), model, isTuesday)
+                cachedBitmap = target
+                cachedKey = key
+                bmp = target
+            }
+
+            val clip = canvas.clipBounds
+            if (!clip.isEmpty && clip.left >= 0 && clip.top >= 0 && clip.right <= w && clip.bottom <= h) {
+                canvas.drawBitmap(bmp, clip, clip, null)
+            } else {
+                canvas.drawBitmap(bmp, 0f, 0f, null)
+            }
+        }
+    }
+
+    private fun drawDayPlannerBgUncached(canvas: Canvas, model: DayPlannerModel?, isTuesday: Boolean) {
         val width = canvas.width.toFloat()
         val height = canvas.height.toFloat()
         canvas.drawColor(Color.WHITE)
 
         if (width <= 0f || height <= 200f) return
-
-        val model: DayPlannerModel? = DayPlannerState.currentDayModel
-        val isTuesday = model?.isTuesday ?: (LocalDate.now().dayOfWeek == DayOfWeek.TUESDAY)
 
         val midX = width * 0.5f
         val dashboardBottomY = dashboardBottomY(height)

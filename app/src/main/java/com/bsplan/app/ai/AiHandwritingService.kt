@@ -1,11 +1,14 @@
 package com.bsplan.app.ai
 
+import com.bsplan.app.actionitems.MemoPageText
 import com.bsplan.app.data.db.Stroke
 import com.bsplan.app.ocr.DigitalInkModelManager
 import com.bsplan.app.ocr.DigitalInkService
 import com.bsplan.app.utils.TaggedLog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.coroutineScope
 
 private val log = TaggedLog("AiHandwritingService")
 
@@ -71,30 +74,48 @@ class AiHandwritingService {
         }
 
         try {
-            if (!DigitalInkModelManager.isModelReady()) {
-                val error = "Digital Ink model not downloaded. Please wait for model download to complete."
-                log.w(error)
-                onStateChange(RecognitionState.Error(error))
-                return Result.failure(IllegalStateException(error))
+            val digitalInkService = DigitalInkService.create(
+                context.applicationContext,
+                CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            )
+            if (!digitalInkService.isReady()) {
+                // Trigger on-demand ML Kit recognizer init/download if BOOX MyScript isn't available
+                if (DigitalInkModelManager.ensureActiveRecognizer() == null) {
+                    val error = "Digital Ink model not downloaded. Please wait for model download to complete."
+                    log.w(error)
+                    onStateChange(RecognitionState.Error(error))
+                    return Result.failure(IllegalStateException(error))
+                }
             }
 
             onStateChange(RecognitionState.ExtractingText)
             log.d("Digital Ink: Recognizing ${strokes.size} strokes")
 
-            val digitalInkService = DigitalInkService.create(context, CoroutineScope(Dispatchers.Default))
-            val result = digitalInkService.recognizeStrokes(strokes)
+            // Segment multi-line selections top-to-bottom so multi-line lasso selections preserve line breaks
+            val strokeLines = MemoPageText.lines(strokes).ifEmpty { listOf(strokes) }
+            val recognizedLines = mutableListOf<String>()
+            var totalConfidence = 0f
+            for (lineStrokes in strokeLines) {
+                val lineResult = digitalInkService.recognizeStrokes(lineStrokes)
+                if (!lineResult.isEmpty && lineResult.text.isNotBlank()) {
+                    recognizedLines.add(lineResult.text.trim())
+                    totalConfidence += lineResult.confidence
+                }
+            }
+            val combinedText = recognizedLines.joinToString("\n")
+            val avgConfidence = if (recognizedLines.isNotEmpty()) totalConfidence / recognizedLines.size else 0f
 
-            if (result.isEmpty) {
+            if (combinedText.isBlank()) {
                 log.i("Digital Ink: No text detected")
                 onStateChange(RecognitionState.NoTextFound("No handwritten text detected in selection"))
                 return Result.failure(NoTextFoundException("No handwritten text detected"))
             }
 
-            log.i("Digital Ink: Recognized ${result.text.length} chars (confidence=${result.confidence})")
+            log.i("Digital Ink: Recognized ${combinedText.length} chars across ${recognizedLines.size} line(s) (confidence=$avgConfidence)")
 
             val aiResult = AiRecognitionResult(
-                rawText = result.text,
-                formattedText = result.text,
+                rawText = combinedText,
+                formattedText = combinedText,
                 hasFormatting = false
             )
 

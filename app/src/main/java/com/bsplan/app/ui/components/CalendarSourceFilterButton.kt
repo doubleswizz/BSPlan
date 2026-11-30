@@ -90,12 +90,6 @@ internal fun CalendarSourceFilterList(
         if (hasGoogleAccount) FilterRow("Google", filter.showGoogle, {
             Icon(painterResource(R.drawable.ic_google_calendar), null, tint = Color.Unspecified, modifier = Modifier.size(22.dp))
         }) { onToggleSource(CalendarSource.GOOGLE) }
-        if (hasOutlookAccount) FilterRow("Outlook", filter.showOutlook, {
-            Icon(painterResource(R.drawable.ic_outlook), null, tint = Color.Unspecified, modifier = Modifier.size(22.dp))
-        }) { onToggleSource(CalendarSource.OUTLOOK) }
-        if (hasCalDavAccount) FilterRow(CALDAV_TAB_LABEL, filter.showCalDav, { CalDavMark(22.dp) }) {
-            onToggleSource(CalendarSource.CALDAV)
-        }
     }
 }
 

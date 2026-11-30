@@ -57,11 +57,7 @@ fun AiProcessingDialog(
                     verticalArrangement = Arrangement.Center,
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(48.dp),
-                        color = EInkTheme.Colors.primary,
-                        strokeWidth = 4.dp
-                    )
+                    com.bsplan.app.ui.components.EinkLoadingDots()
                     Spacer(modifier = Modifier.height(20.dp))
 
                     // Fun/Entertaining Message (Primary) - uses EInkTheme.AiProcessingFeedback defaults

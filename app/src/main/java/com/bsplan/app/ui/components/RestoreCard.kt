@@ -170,11 +170,7 @@ fun RestoreCard(
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(20.dp),
-                        strokeWidth = 2.dp,
-                        color = EInkTheme.Colors.darkGray
-                    )
+                    EinkLoadingDotsInline(color = EInkTheme.Colors.darkGray)
                     Spacer(modifier = Modifier.width(12.dp))
                     Text(
                         text = "Loading backups...",
@@ -190,11 +186,7 @@ fun RestoreCard(
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(20.dp),
-                        strokeWidth = 2.dp,
-                        color = EInkTheme.Colors.darkGray
-                    )
+                    EinkLoadingDotsInline(color = EInkTheme.Colors.darkGray)
                     Spacer(modifier = Modifier.width(12.dp))
                     Text(
                         text = "Restoring backup...",

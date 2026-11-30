@@ -9,8 +9,6 @@ import com.bsplan.app.data.db.CalendarSelectionDao
 import com.bsplan.app.data.db.CalendarSelectionEntity
 import com.bsplan.app.data.db.ConnectedAccountDao
 import com.bsplan.app.data.db.ConnectedAccountEntity
-import com.bsplan.app.data.db.collectCoveredDayIds
-import com.bsplan.app.data.db.smartLinkFieldsChanged
 import com.bsplan.app.data.model.AccountType
 import com.bsplan.app.data.model.CalendarSelection
 import com.bsplan.app.data.model.ConnectedAccount
@@ -18,16 +16,12 @@ import com.bsplan.app.data.model.ProviderId
 import com.bsplan.app.data.model.ProviderCalendar
 import com.bsplan.app.data.model.ProviderEvent
 import com.bsplan.app.data.model.WritableCalendar
-import com.bsplan.app.booxnotes.SmartLinkRefreshCoordinator
-import com.bsplan.app.ocr.OcrQuotaManager
 import com.bsplan.app.ocr.model.OcrSource
 import com.bsplan.app.ocr.semantic.EventSemanticIndexingWorker
 import com.bsplan.app.ocr.semantic.SemanticGeniusService
-import com.bsplan.app.sync.provider.CalDavCalendarProvider
 import com.bsplan.app.sync.provider.CalendarProvider
 import com.bsplan.app.sync.provider.CalendarProviderException
 import com.bsplan.app.sync.provider.GoogleCalendarProvider
-import com.bsplan.app.sync.provider.OutlookCalendarProvider
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -79,11 +73,9 @@ import java.time.LocalDate
 class MultiAccountSyncManager(
     private val context: Context,
     private val googleProvider: GoogleCalendarProvider,
-    private val outlookProvider: OutlookCalendarProvider,
     private val accountDao: ConnectedAccountDao,
     private val selectionDao: CalendarSelectionDao,
-    private val eventRepository: CalendarEventRepository,
-    private val calDavProvider: CalDavCalendarProvider = CalDavCalendarProvider.create(context)
+    private val eventRepository: CalendarEventRepository
 ) {
     companion object {
         private const val TAG = "MultiAccountSyncManager"
@@ -98,21 +90,14 @@ class MultiAccountSyncManager(
             val accountDao = database.connectedAccountDao()
             val eventRepository = CalendarEventRepository(appContext)
             val googleAuth = GoogleAuthManager(appContext)
-            val outlookAuth = com.bsplan.app.sync.outlook.OutlookAuthManager(appContext)
             return MultiAccountSyncManager(
                 appContext,
                 GoogleCalendarProvider(appContext, googleAuth, CalendarSyncManager(appContext, googleAuth, eventRepository), accountDao, eventRepository),
-                OutlookCalendarProvider(appContext, outlookAuth, com.bsplan.app.sync.outlook.OutlookCalendarService(outlookAuth), accountDao),
                 accountDao,
                 database.calendarSelectionDao(),
                 eventRepository
             )
         }
-    }
-
-    private val quotaManager by lazy { OcrQuotaManager(context.applicationContext) }
-    private val smartLinkRefreshCoordinator by lazy {
-        SmartLinkRefreshCoordinator(context.applicationContext, eventRepository = eventRepository)
     }
 
     private val offlineChanges by lazy {
@@ -159,23 +144,8 @@ class MultiAccountSyncManager(
         }
     }
 
-    private suspend fun refreshSmartLinksForEvents(events: Collection<CalendarEvent>, reason: String) {
-        val affectedDates = collectCoveredDayIds(events)
-        if (affectedDates.isEmpty()) return
-        smartLinkRefreshCoordinator.refreshDates(affectedDates, reason)
-    }
-
     private suspend fun refreshSemanticProfileForEvent(event: CalendarEvent) {
         val semanticService = SemanticGeniusService(context)
-        if (!quotaManager.isSemanticExtractionEnabled) {
-            try {
-                semanticService.deleteEventProfile(OcrSource.CALENDAR_EVENT, event.id)
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to clear semantic profile for event ${event.id}: ${e.message}")
-            }
-            return
-        }
-
         try {
             semanticService.invalidateEventProfile(event.id)
             semanticService.indexEvent(event)
@@ -189,13 +159,13 @@ class MultiAccountSyncManager(
     // ═══════════════════════════════════════════════════════════════════════════
 
     /**
-     * Get the provider for a given provider ID.
+     * Get the provider for a given provider ID (Google Calendar only).
      */
     fun getProvider(providerId: ProviderId): CalendarProvider {
         return when (providerId) {
             ProviderId.GOOGLE -> googleProvider
-            ProviderId.OUTLOOK -> outlookProvider
-            ProviderId.CALDAV -> calDavProvider
+            ProviderId.OUTLOOK, ProviderId.CALDAV ->
+                throw java.lang.UnsupportedOperationException("${providerId.name} sync has been removed")
         }
     }
 
@@ -315,47 +285,7 @@ class MultiAccountSyncManager(
         }
     }
 
-    /**
-     * Add (or sign in again to) a CalDAV account from the sign-in form (plan stage 3), then fetch
-     * its calendars like a new Google or Outlook account. Fails with the connection's reason
-     * (wrong password, untrusted certificate, no calendars…) for the form to show.
-     */
-    internal suspend fun addCalDavAccount(
-        accountType: AccountType,
-        address: String,
-        username: String,
-        password: String,
-        trustedCertSha256: String? = null,
-        choice: com.bsplan.app.sync.caldav.CalDavUseChoice? = null
-    ): Result<com.bsplan.app.sync.caldav.CalDavSignedIn> = withContext(Dispatchers.IO) {
-        calDavProvider.signIn(accountType, address, username, password, trustedCertSha256, choice).onSuccess { signedIn ->
-            refreshCalendarsForAccount(signedIn.account.id)
-            rescheduleBackgroundSync()
-        }
-    }
-
-    /** Whether a CalDAV account is used for its calendars ("Use for: Calendars", owner decision 78); other accounts always are. */
-    internal fun calDavCalendarsOn(accountId: String): Boolean =
-        com.bsplan.app.data.db.AppDatabase.getDatabase(context).calDavDao().getAccount(accountId)?.useCalendars ?: true
-
-    /**
-     * "Use for: Calendars" switched (owner decision 78). Off: the account's events and its calendars
-     * for new events go, and syncs skip it; on: its calendars are read again (the ticks it had stay).
-     */
-    internal suspend fun setCalDavCalendarsOn(accountId: String, on: Boolean) = withContext(Dispatchers.IO) {
-        val database = com.bsplan.app.data.db.AppDatabase.getDatabase(context)
-        database.calDavDao().setUseCalendars(accountId, on)
-        if (on) {
-            refreshCalendarsForAccount(accountId)
-        } else {
-            database.calendarEventDao().deleteByAccountId(accountId)
-            _allWritableCalendars.value = _allWritableCalendars.value.filterNot { it.accountId == accountId }
-        }
-    }
-
-    /** The certificate the user trusted for this server and name, if any ("Trust This Server"). */
-    internal suspend fun trustedCalDavCertificate(address: String, username: String): String? =
-        calDavProvider.trustedCertificate(address, username)
+    internal fun calDavCalendarsOn(@Suppress("UNUSED_PARAMETER") accountId: String): Boolean = false
 
     /**
      * Remove an account and clean up associated data.
@@ -793,11 +723,6 @@ class MultiAccountSyncManager(
             } else {
                 emptyList()
             }
-            // Events whose Smart Link fields changed: their old and new days get re-linked. For Google the
-            // provider (CalendarSyncManager) has already saved and re-linked them, so this finds none (Oct 2026)
-            val existingById = existingEvents.associateBy { it.id }
-            val smartLinkChangedEvents = calendarEvents.filter { smartLinkFieldsChanged(existingById[it.id], it) }
-            val changedExistingEvents = smartLinkChangedEvents.mapNotNull { existingById[it.id] }
 
             // Calculate new vs updated
             var newCount = 0
@@ -816,27 +741,10 @@ class MultiAccountSyncManager(
             }
 
             // Inline semantic indexing for synced events
-            // Index directly during sync so Smart Link works immediately after sync completes.
-            // Uses bounded parallelism (4 concurrent) since extraction is CPU-only (dictionaries + regex).
-            // Failed events fall back to WorkManager for retry.
             if (newCount + updatedCount > 0) {
                 val semanticService = SemanticGeniusService(context)
-                if (!quotaManager.isSemanticExtractionEnabled) {
-                    Log.i(TAG, "Skipping inline event indexing because semantic extraction is disabled (${quotaManager.describeAppliedConfig()})")
-
-                    // If event semantics are disabled during sync, remove the fetched profiles so
-                    // stale semantic data does not survive and silently reappear later.
-                    calendarEvents.forEach { event ->
-                        try {
-                            semanticService.deleteEventProfile(OcrSource.CALENDAR_EVENT, event.id)
-                        } catch (e: Exception) {
-                            Log.w(TAG, "Failed to clear semantic profile for event ${event.id}: ${e.message}")
-                        }
-                    }
-                } else {
+                run {
                     val now = System.currentTimeMillis()
-
-                    // Sort by proximity to today - closest events indexed first for faster Smart Link
                     val sortedEvents = calendarEvents
                         .sortedBy { kotlin.math.abs(it.startTime - now) }
 
@@ -903,11 +811,6 @@ class MultiAccountSyncManager(
                         Log.d(TAG, "All ${sortedEvents.size} events already indexed, skipping")
                     }
                 }
-
-                refreshSmartLinksForEvents(
-                    events = changedExistingEvents + smartLinkChangedEvents,
-                    reason = "cloud sync refreshed events"
-                )
             }
 
             val duration = System.currentTimeMillis() - startTime
@@ -1014,7 +917,6 @@ class MultiAccountSyncManager(
             )
             eventRepository.cacheEvent(calendarEvent)
             refreshSemanticProfileForEvent(calendarEvent)
-            refreshSmartLinksForEvents(listOf(calendarEvent), "cloud event created")
 
             Log.i(TAG, "Created event: ${calendarEvent.id}")
             Result.success(calendarEvent)
@@ -1064,10 +966,6 @@ class MultiAccountSyncManager(
             )
             eventRepository.cacheEvent(calendarEvent)
             refreshSemanticProfileForEvent(calendarEvent)
-            refreshSmartLinksForEvents(
-                events = listOfNotNull(previousCachedEvent, calendarEvent),
-                reason = "cloud event updated"
-            )
 
             Log.i(TAG, "Updated event: ${calendarEvent.id}")
             Result.success(calendarEvent)

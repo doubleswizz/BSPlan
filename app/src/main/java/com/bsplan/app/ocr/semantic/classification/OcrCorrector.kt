@@ -462,18 +462,28 @@ object OcrCorrector {
         // NOTE: DO NOT add single-character removal - it breaks valid "I" tokens
     )
 
+    // Lowercase lookup table + single pre-compiled alternation regex (longest keys first)
+    // Uses (?<!\w) / (?!\w) so slash shorthands like "w/", "w/o", "b/c", "f/u" match properly.
+    private val DIRECT_SUBSTITUTIONS_LOWER: Map<String, String> by lazy {
+        DIRECT_SUBSTITUTIONS.entries.associate { (k, v) -> k.lowercase() to v }
+    }
+
+    private val DIRECT_SUBSTITUTIONS_REGEX: Regex by lazy {
+        val alternation = DIRECT_SUBSTITUTIONS.keys
+            .sortedByDescending { it.length }
+            .joinToString("|") { Regex.escape(it) }
+        Regex("(?i)(?<!\\w)(?:$alternation)(?!\\w)")
+    }
+
     /**
-     * Apply direct substitutions to text.
+     * Apply direct substitutions to text in a single linear regex pass.
      */
     fun applyDirectSubstitutions(text: String): String {
-        var result = text
-        for ((wrong, correct) in DIRECT_SUBSTITUTIONS) {
-            // Case-insensitive replacement preserving original case pattern
-            result = result.replace(Regex("(?i)\\b$wrong\\b")) { match ->
-                preserveCase(match.value, correct)
-            }
+        if (text.isEmpty()) return text
+        return DIRECT_SUBSTITUTIONS_REGEX.replace(text) { match ->
+            val replacement = DIRECT_SUBSTITUTIONS_LOWER[match.value.lowercase()] ?: return@replace match.value
+            preserveCase(match.value, replacement)
         }
-        return result
     }
 
     private fun preserveCase(original: String, replacement: String): String {
@@ -655,8 +665,7 @@ object OcrCorrector {
         ('r' to 'e') to 0.8f,
         ('i' to 'o') to 0.8f,
         ('o' to 'i') to 0.8f,
-        ('n' to 'm') to 0.8f,
-        // m↔n already at 0.6f above
+        // m↔n already at 0.6f above (TIER 3)
         ('u' to 'y') to 0.8f,
         ('y' to 'u') to 0.8f,
         ('t' to 'y') to 0.8f,
@@ -669,94 +678,70 @@ object OcrCorrector {
         ('k' to 'j') to 0.8f
     )
 
+    // Flat ASCII 128x128 lookup table so weightedEditDistance avoids Pair<Char, Char> boxing
+    private val ASCII_CONFUSION_TABLE: FloatArray by lazy {
+        FloatArray(128 * 128) { 1.0f }.apply {
+            for (c in 0 until 128) this[(c shl 7) or c] = 0f
+            for ((pair, cost) in CONFUSION_COSTS) {
+                val a = pair.first.code
+                val b = pair.second.code
+                if (a in 0..127 && b in 0..127) {
+                    this[(a shl 7) or b] = cost
+                }
+            }
+        }
+    }
+
+    private fun substitutionCost(a: Char, b: Char): Float {
+        if (a == b) return 0f
+        val ac = a.code
+        val bc = b.code
+        if (ac < 128 && bc < 128) {
+            return ASCII_CONFUSION_TABLE[(ac shl 7) or bc]
+        }
+        return CONFUSION_COSTS[a to b] ?: 1.0f
+    }
+
     /**
-     * Multi-character OCR confusions.
-     *
-     * These handle cases where multiple characters merge into one or vice versa.
-     * Enhanced Jan 2026 with comprehensive handwriting patterns.
+     * Multi-character OCR confusions (List of pairs so keys like "m", "n", "h", "ll", "w" are
+     * never overwritten as they were in mapOf(...)). Checked bidirectionally in weightedEditDistance.
      */
-    private val MULTI_CHAR_CONFUSIONS = mapOf(
-        // ─────────────────────────────────────────────────────────────────────────
+    private val MULTI_CHAR_CONFUSIONS: List<Pair<String, String>> = listOf(
         // Classic OCR confusions (rn/m, vv/w, cl/d)
-        // ─────────────────────────────────────────────────────────────────────────
         "rn" to "m",
-        "m" to "rn",
         "vv" to "w",
-        "w" to "vv",
         "cl" to "d",
-        "d" to "cl",
         "li" to "h",
-        "h" to "li",
         "ii" to "n",
-        "n" to "ii",
-
-        // ─────────────────────────────────────────────────────────────────────────
-        // Handwriting "hump" errors (#1 handwriting OCR problem)
-        // ─────────────────────────────────────────────────────────────────────────
-        "nn" to "m",    // Two n's merge into m
-        "m" to "nn",
-        "in" to "m",    // Tight "in" looks like m
-        "m" to "in",
-        "ni" to "m",    // Reversed
-        "iii" to "m",   // Three strokes = m
-
-        // ─────────────────────────────────────────────────────────────────────────
+        // Handwriting "hump" errors
+        "nn" to "m",
+        "in" to "m",
+        "ni" to "m",
+        "iii" to "m",
         // Double-stroke errors (ll, tt patterns)
-        // ─────────────────────────────────────────────────────────────────────────
-        "ll" to "h",    // Two tall strokes read as h
-        "h" to "ll",
-        "tt" to "ll",   // Crossbars vanish
-        "ll" to "tt",
-        "ff" to "ll",   // f stems become l stems
-        "ll" to "ff",
-
-        // ─────────────────────────────────────────────────────────────────────────
-        // Cursive ligature errors (ri, er patterns)
-        // ─────────────────────────────────────────────────────────────────────────
-        "ri" to "n",    // Cursive ri close together
-        "n" to "ri",
-        "er" to "n",    // Tight "er" looks like n
-        "n" to "er",
-        "ir" to "n",    // Tight ir
-        "ch" to "h",    // c disappears
-        "h" to "ch",
-        "th" to "h",    // t cross lost
-        "h" to "th",
-
-        // ─────────────────────────────────────────────────────────────────────────
-        // Double letter collapse/expansion (oo, ee, ss)
-        // ─────────────────────────────────────────────────────────────────────────
-        "oo" to "u",    // book → buk
-        "u" to "oo",
-        "ee" to "e",    // need → ned (collapsed)
-        "ss" to "s",    // miss → mis
-        "uu" to "w",    // Double u = w (literally)
-        "w" to "uu",
-        "iu" to "w",    // Stylus: iu looks like w
-        "w" to "iu",
-
-        // ─────────────────────────────────────────────────────────────────────────
-        // Ligatures and special characters
-        // ─────────────────────────────────────────────────────────────────────────
+        "ll" to "h",
+        "tt" to "ll",
+        "ff" to "ll",
+        // Cursive ligature errors
+        "ri" to "n",
+        "er" to "n",
+        "ir" to "n",
+        "ch" to "h",
+        "th" to "h",
+        // Double letter collapse/expansion
+        "oo" to "u",
+        "ee" to "e",
+        "ss" to "s",
+        "uu" to "w",
+        "iu" to "w",
+        // Ligatures
         "ae" to "æ",
-        "æ" to "ae",
-        "oe" to "œ",
-        "œ" to "oe",
-        "fi" to "fi",   // fi ligature (unicode)
-        "fl" to "fl"    // fl ligature (unicode)
+        "oe" to "œ"
     )
 
     /**
      * Compute weighted edit distance considering OCR confusions.
-     *
-     * Enhanced Jan 2026:
-     * - Damerau-Levenshtein transposition support (swapped adjacent letters cost 0.5)
-     * - Bi-directional multi-character confusion matching
-     * - Single transposition detection (fast path)
-     *
-     * @param s1 First string (from OCR)
-     * @param s2 Second string (dictionary word)
-     * @return Weighted edit distance (lower = more similar)
+     * Uses 3 rolling 1D DP rows and flat ASCII confusion lookup table (zero per-cell boxing).
      */
     fun weightedEditDistance(s1: String, s2: String): Float {
         val a = s1.lowercase()
@@ -767,64 +752,53 @@ object OcrCorrector {
         if (b.isEmpty()) return a.length.toFloat()
 
         // Fast path: Check for single transposition (very common typo)
-        // "hte" -> "the", "recieve" -> "receive"
         if (a.length == b.length && a.length >= 2) {
             val transpositionDistance = checkSingleTransposition(a, b)
             if (transpositionDistance != null) return transpositionDistance
         }
 
-        // Check multi-character confusions (both directions)
+        // Check multi-character confusions (both directions, avoiding duplicate pairs)
         for ((pattern, replacement) in MULTI_CHAR_CONFUSIONS) {
-            // Forward: a contains pattern -> compare with b
-            if (a.contains(pattern)) {
-                val expanded = a.replace(pattern, replacement)
-                if (expanded == b) return 0.3f
-            }
-            // Reverse: b contains pattern -> compare with a
-            if (b.contains(pattern)) {
-                val expanded = b.replace(pattern, replacement)
-                if (expanded == a) return 0.3f
-            }
+            if (a.contains(pattern) && a.replace(pattern, replacement) == b) return 0.3f
+            if (b.contains(pattern) && b.replace(pattern, replacement) == a) return 0.3f
         }
 
-        // Damerau-Levenshtein with weighted costs
+        // Damerau-Levenshtein with weighted costs using 3 rolling 1D rows
         val m = a.length
         val n = b.length
-        val dp = Array(m + 1) { FloatArray(n + 1) }
-
-        for (i in 0..m) dp[i][0] = i.toFloat()
-        for (j in 0..n) dp[0][j] = j.toFloat()
+        var prev2 = FloatArray(n + 1)
+        var prev1 = FloatArray(n + 1) { it.toFloat() }
+        var curr = FloatArray(n + 1)
 
         for (i in 1..m) {
+            curr[0] = i.toFloat()
+            val charA = a[i - 1]
             for (j in 1..n) {
-                val charA = a[i - 1]
                 val charB = b[j - 1]
-
-                val cost = if (charA == charB) {
-                    0f
-                } else {
-                    // Check if this is a common OCR confusion
-                    CONFUSION_COSTS[charA to charB] ?: 1.0f
-                }
+                val cost = substitutionCost(charA, charB)
 
                 var minDist = min(
                     min(
-                        dp[i - 1][j] + 1.0f,      // Deletion
-                        dp[i][j - 1] + 1.0f       // Insertion
+                        prev1[j] + 1.0f,       // Deletion
+                        curr[j - 1] + 1.0f     // Insertion
                     ),
-                    dp[i - 1][j - 1] + cost       // Substitution (weighted)
+                    prev1[j - 1] + cost        // Substitution (weighted)
                 )
 
                 // Damerau transposition: check if swapping adjacent chars helps
-                if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]) {
-                    minDist = min(minDist, dp[i - 2][j - 2] + 0.5f)  // Transposition cost
+                if (i > 1 && j > 1 && charA == b[j - 2] && a[i - 2] == charB) {
+                    minDist = min(minDist, prev2[j - 2] + 0.5f)
                 }
 
-                dp[i][j] = minDist
+                curr[j] = minDist
             }
+            val swap = prev2
+            prev2 = prev1
+            prev1 = curr
+            curr = swap
         }
 
-        return dp[m][n]
+        return prev1[n]
     }
 
     /**

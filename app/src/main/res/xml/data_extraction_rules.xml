@@ -8,14 +8,22 @@
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="sharedpref" path="bsplan_google_auth.xml" />
+        <exclude domain="sharedpref" path="boox_day_google_auth.xml" />
         <exclude domain="sharedpref" path="account_secrets.xml" />
         <exclude domain="sharedpref" path="task_sync.xml" />
+        <exclude domain="sharedpref" path="export_folders.xml" />
+        <exclude domain="sharedpref" path="daily_notes.xml" />
         <exclude domain="file" path="pages/previews/" />
+        <exclude domain="file" path="bsplandb/backups/" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="sharedpref" path="bsplan_google_auth.xml" />
+        <exclude domain="sharedpref" path="boox_day_google_auth.xml" />
         <exclude domain="sharedpref" path="account_secrets.xml" />
         <exclude domain="sharedpref" path="task_sync.xml" />
+        <exclude domain="sharedpref" path="export_folders.xml" />
+        <exclude domain="sharedpref" path="daily_notes.xml" />
         <exclude domain="file" path="pages/previews/" />
+        <exclude domain="file" path="bsplandb/backups/" />
     </device-transfer>
 </data-extraction-rules>

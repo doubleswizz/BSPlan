@@ -27,8 +27,8 @@ import com.bsplan.app.utils.ensureNotMainThread
 import com.onyx.android.sdk.api.device.epd.EpdController
 import android.util.Log
 import com.bsplan.app.utils.TaggedLog
-import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
-import org.apache.commons.compress.compressors.gzip.GzipCompressorOutputStream
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 import org.w3c.dom.Document
 import org.w3c.dom.Element
 import java.io.BufferedInputStream
@@ -73,31 +73,34 @@ class XoppFile(
             }
         )
 
-        BufferedWriter(OutputStreamWriter(FileOutputStream(tmp), Charsets.UTF_8)).use { writer ->
-            writer.write("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
-            writer.write("<xournal creator=\"BSPlan ${BuildConfig.VERSION_NAME}\" version=\"0.4\">\n")
-            when (target) {
-                is ExportTarget.Book -> {
-                    val book = BookRepository(context).getById(target.bookId)
-                        ?: throw IOException("Book not found: ${target.bookId}")
-                    book.pageIds.forEach { pageId ->
-                        writePage(pageId, writer)
+        try {
+            BufferedWriter(OutputStreamWriter(FileOutputStream(tmp), Charsets.UTF_8)).use { writer ->
+                writer.write("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+                writer.write("<xournal creator=\"BSPlan ${BuildConfig.VERSION_NAME}\" version=\"0.4\">\n")
+                when (target) {
+                    is ExportTarget.Book -> {
+                        val book = BookRepository(context).getById(target.bookId)
+                            ?: throw IOException("Book not found: ${target.bookId}")
+                        book.pageIds.forEach { pageId ->
+                            writePage(pageId, writer)
+                        }
                     }
-                }
 
-                is ExportTarget.Page -> {
-                    writePage(target.pageId, writer)
-                }
+                    is ExportTarget.Page -> {
+                        writePage(target.pageId, writer)
+                    }
 
-                is ExportTarget.DayPages, is ExportTarget.Days -> throw IOException("XOPP export not supported for day pages")
+                    is ExportTarget.DayPages, is ExportTarget.Days -> throw IOException("XOPP export not supported for day pages")
+                }
+                writer.write("</xournal>\n")
             }
-            writer.write("</xournal>\n")
-        }
 
-        GzipCompressorOutputStream(BufferedOutputStream(output)).use { gz ->
-            tmp.inputStream().use { it.copyTo(gz) }
+            GZIPOutputStream(BufferedOutputStream(output)).use { gz ->
+                tmp.inputStream().use { it.copyTo(gz) }
+            }
+        } finally {
+            tmp.delete()
         }
-        tmp.delete()
     }
 
 
@@ -233,8 +236,9 @@ class XoppFile(
     fun importBook(uri: Uri, savePageToDatabase: (PageContent) -> Unit) {
         log.v("Importing book from $uri")
         ensureNotMainThread("xoppImportBook")
-        val inputStream = context.contentResolver.openInputStream(uri) ?: return
-        val xmlContent = extractXmlFromXopp(inputStream) ?: return
+        val xmlContent = context.contentResolver.openInputStream(uri)?.use { inputStream ->
+            extractXmlFromXopp(inputStream)
+        } ?: return
 
         val document = parseXml(xmlContent) ?: return
 
@@ -255,7 +259,7 @@ class XoppFile(
      */
     private fun extractXmlFromXopp(inputStream: InputStream): String? {
         return try {
-            GzipCompressorInputStream(BufferedInputStream(inputStream)).bufferedReader()
+            GZIPInputStream(BufferedInputStream(inputStream)).bufferedReader()
                 .use { it.readText() }
         } catch (e: IOException) {
             log.e("Error extracting XML from .xopp file: ${e.message}")

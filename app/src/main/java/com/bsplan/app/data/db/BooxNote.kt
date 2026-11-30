@@ -10,10 +10,6 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import android.util.Log
 import java.util.Collections
-import com.bsplan.app.booxnotes.LinkConfidence
-import com.bsplan.app.booxnotes.MatchReason
-import com.bsplan.app.booxnotes.SmartLinkDataQualityFlag
-import com.bsplan.app.booxnotes.SmartLinkDecisionMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -85,7 +81,7 @@ data class BooxNoteLink(
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
     val lastReviewedAt: Long? = null,   // NEW: When user last interacted with this link
-    val decisionMode: String = SmartLinkDecisionMode.LEGACY.name,
+    val decisionMode: String = "LEGACY",
     val engineVersion: String? = null,
     val dataQualityFlagsJson: String? = null
 )
@@ -385,7 +381,7 @@ internal fun buildDismissedSuggestionLink(
         createdAt = existingLink?.createdAt ?: timestamp,
         updatedAt = timestamp,
         lastReviewedAt = existingLink?.lastReviewedAt,
-        decisionMode = existingLink?.decisionMode ?: SmartLinkDecisionMode.LEGACY.name,
+        decisionMode = existingLink?.decisionMode ?: "LEGACY",
         engineVersion = existingLink?.engineVersion,
         dataQualityFlagsJson = existingLink?.dataQualityFlagsJson
     )
@@ -416,7 +412,7 @@ internal fun applyDeletedEventToLink(
         needsAttention = if (activeEventDeleted) true else existingLink.needsAttention,
         updatedAt = timestamp,
         dataQualityFlagsJson = if (activeEventDeleted) {
-            toJsonStringList(existingFlags + SmartLinkDataQualityFlag.LINKED_EVENT_DELETED.name)
+            toJsonStringList(existingFlags + "LINKED_EVENT_DELETED")
         } else {
             existingLink.dataQualityFlagsJson
         }
@@ -872,69 +868,14 @@ class BooxNoteRepository(context: Context) {
             updatedAt = System.currentTimeMillis(),
             lastReviewedAt = if (isManual) System.currentTimeMillis() else existingLink?.lastReviewedAt,
             decisionMode = when {
-                isManual -> SmartLinkDecisionMode.MANUAL_LINK.name
-                else -> existingLink?.decisionMode ?: SmartLinkDecisionMode.LEGACY.name
+                isManual -> "MANUAL_LINK"
+                else -> existingLink?.decisionMode ?: "LEGACY"
             },
             engineVersion = existingLink?.engineVersion,
             dataQualityFlagsJson = existingLink?.dataQualityFlagsJson
         )
         linkDao.upsert(link)
         // PERFORMANCE: Invalidate cache - we don't know which date, so clear all
-        invalidateLinksCache()
-    }
-
-    /**
-     * Enhanced link method with confidence tracking.
-     * Used by the auto-linking algorithm.
-     */
-    suspend fun linkNoteToEventEnhanced(
-        noteId: String,
-        eventId: String?,
-        linkedDayDate: String,
-        confidence: LinkConfidence,
-        confidenceScore: Int,
-        matchReasons: List<MatchReason>,
-        suggestedEventIds: List<String>,
-        needsAttention: Boolean,
-        isManual: Boolean = false,
-        decisionMode: SmartLinkDecisionMode = SmartLinkDecisionMode.LEGACY,
-        engineVersion: String? = null,
-        dataQualityFlags: List<SmartLinkDataQualityFlag> = emptyList()
-    ) {
-        val existingLink = linkDao.getLinkForNote(noteId)
-
-        // Serialize match reasons to JSON
-        val reasonsJson = if (matchReasons.isNotEmpty()) {
-            "[${matchReasons.joinToString(",") { "\"${it.name}\"" }}]"
-        } else null
-
-        // Serialize suggested event IDs to JSON
-        val suggestionsJson = if (suggestedEventIds.isNotEmpty()) {
-            "[${suggestedEventIds.joinToString(",") { "\"$it\"" }}]"
-        } else null
-
-        val dataQualityJson = toJsonStringList(dataQualityFlags.map { it.name })
-
-        val link = BooxNoteLink(
-            id = existingLink?.id ?: UUID.randomUUID().toString(),
-            noteUniqueId = noteId,
-            linkedEventId = eventId,
-            linkedDayDate = linkedDayDate,
-            isManualLink = isManual,
-            confidence = confidence.name,
-            confidenceScore = confidenceScore,
-            matchReasons = reasonsJson,
-            suggestedEventIds = suggestionsJson,
-            dismissedEventIds = existingLink?.dismissedEventIds,  // Preserve dismissed
-            needsAttention = needsAttention,
-            createdAt = existingLink?.createdAt ?: System.currentTimeMillis(),
-            updatedAt = System.currentTimeMillis(),
-            lastReviewedAt = existingLink?.lastReviewedAt,
-            decisionMode = decisionMode.name,
-            engineVersion = engineVersion ?: existingLink?.engineVersion,
-            dataQualityFlagsJson = dataQualityJson
-        )
-        linkDao.upsert(link)
         invalidateLinksCache()
     }
 
@@ -1112,7 +1053,7 @@ class BooxNoteRepository(context: Context) {
             createdAt = existingLink?.createdAt ?: System.currentTimeMillis(),
             updatedAt = System.currentTimeMillis(),
             lastReviewedAt = System.currentTimeMillis(),
-            decisionMode = SmartLinkDecisionMode.MANUAL_ACCEPT_SUGGESTION.name,
+            decisionMode = "MANUAL_ACCEPT_SUGGESTION",
             engineVersion = existingLink?.engineVersion,
             dataQualityFlagsJson = existingLink?.dataQualityFlagsJson
         )

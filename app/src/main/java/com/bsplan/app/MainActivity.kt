@@ -87,13 +87,14 @@ class MainActivity : ComponentActivity() {
      *   briefly apply the device's native DPI before our override takes effect.
      */
     private fun setAppDensity(targetDpi: Int = AppDensity.dpi, propagateToCompose: Boolean = false) {
+        val currentDpi = resources.configuration.densityDpi
+        val currentFontScale = resources.configuration.fontScale
         AppDensity.apply(resources, targetDpi)
         AppDensity.apply(applicationContext.resources, targetDpi)
 
-        // Propagate configuration change to Compose's LocalDensity/LocalConfiguration.
-        // Only needed when returning from external activities (Google Play billing, MSAL auth)
-        // that may have reset the density. NOT safe in onCreate — causes density flicker.
-        if (propagateToCompose) {
+        // Propagate configuration change to Compose's LocalDensity/LocalConfiguration only when
+        // an external activity actually altered DPI or fontScale (avoids needless full recomposition).
+        if (propagateToCompose && (currentDpi != targetDpi || currentFontScale != 1f)) {
             @Suppress("DEPRECATION")
             resources.updateConfiguration(resources.configuration, resources.displayMetrics)
             // The BOOX per-app DPI hook runs inside updateConfiguration (see AppDensity)
@@ -148,9 +149,8 @@ class MainActivity : ComponentActivity() {
 
 
         val snackState = SnackState()
-        snackState.registerGlobalSnackObserver()
-        snackState.registerCancelGlobalSnackObserver()
-        PageDataManager.registerComponentCallbacks(this)
+        snackState.registerGlobalSnackObserver(lifecycleScope)
+        snackState.registerCancelGlobalSnackObserver(lifecycleScope)
 
         // PERFORMANCE FIX: Hybrid settings loading
         // 1. Read showWelcome from fast SharedPreferences (~1ms) - required for Router decision
@@ -216,7 +216,7 @@ class MainActivity : ComponentActivity() {
         //EpdDeviceManager.enterAnimationUpdate(true);
 //        val intentData = intent.data?.lastPathSegment
 
-        readTaskFocusExtras(intent)
+        com.bsplan.app.notifications.NotificationNavigation.handleIntent(intent)
         setBSPlanContent(snackState)
 
         // In-app updates (Oct 2026): checks GitHub for a newer release 15 s from now
@@ -228,21 +228,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        readTaskFocusExtras(intent)
-    }
-
-    /** A reminder notification tap opens its task (plan T3, Oct 2026); MainScreen does the navigation. */
-    private fun readTaskFocusExtras(intent: Intent?) {
-        if (intent?.getStringExtra(com.bsplan.app.notifications.NotificationHelper.EXTRA_OPEN_TAB) !=
-            com.bsplan.app.notifications.NotificationHelper.TAB_TASKS
-        ) return
-        val date = intent.getStringExtra(com.bsplan.app.notifications.NotificationHelper.EXTRA_NAVIGATE_TO_DATE) ?: return
-        com.bsplan.app.ui.TaskFocusRequests.request(
-            com.bsplan.app.ui.TaskFocusRequest(
-                taskId = intent.getStringExtra(com.bsplan.app.notifications.NotificationHelper.EXTRA_TASK_ID),
-                dayDate = date
-            )
-        )
+        com.bsplan.app.notifications.NotificationNavigation.handleIntent(intent)
     }
 
 
@@ -349,7 +335,7 @@ class MainActivity : ComponentActivity() {
         android.util.TypedValue.applyDimension(
             android.util.TypedValue.COMPLEX_UNIT_MM,
             10f,
-            resources.displayMetrics
+            Resources.getSystem().displayMetrics
         )
     }
 
@@ -383,6 +369,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         DrawCanvas.cancelAndroidStylusInput()
+        DrawCanvas.clearTransientStylusState()
         super.onPause()
 
         // BATTERY FIX: Stop tips timer when app goes to background
@@ -405,7 +392,10 @@ class MainActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         Log.d(TAG, "OnWindowFocusChanged: $hasFocus")
         super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus) DrawCanvas.cancelAndroidStylusInput()
+        if (!hasFocus) {
+            DrawCanvas.cancelAndroidStylusInput()
+            DrawCanvas.clearTransientStylusState()
+        }
         if (hasFocus) {
             enableFullScreen()
         }

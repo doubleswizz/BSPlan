@@ -152,6 +152,9 @@ private fun lz4CompressBlock(raw: ByteArray): ByteArray? {
     return compressed.copyOf(compressedSize) // trim unused tail
 }
 
+private const val MAX_DECOMPRESSED_STROKE_BYTES = 16 * 1024 * 1024
+private const val MAX_RETAINED_TL_BUFFER_BYTES = 1024 * 1024
+
 // Thread-local reusable compression buffer to avoid reallocating for each stroke.
 private val TL_DECOMP_BUFFER = object : ThreadLocal<ByteArray>() {
     override fun initialValue(): ByteArray = ByteArray(0)
@@ -164,10 +167,12 @@ private fun lz4DecompressBlock(
 ): ByteArray {
     val codec = lz4Codec
         ?: throw IllegalStateException("LZ4 decoder unavailable for compressed stroke payload")
-    var restored = TL_DECOMP_BUFFER.get()
-    if (restored!!.size < originalSize) {
+    var restored = TL_DECOMP_BUFFER.get()!!
+    if (restored.size < originalSize) {
         restored = ByteArray(originalSize)
-        TL_DECOMP_BUFFER.set(restored)
+        if (originalSize <= MAX_RETAINED_TL_BUFFER_BYTES) {
+            TL_DECOMP_BUFFER.set(restored)
+        }
     }
     val restoredSize = codec.decompressor.decompress(
         compressed, offset, compressed.size - offset, restored, 0, originalSize
@@ -216,12 +221,14 @@ private val TL_ENCODING_BUFFER = object : ThreadLocal<ByteBuffer>() {
 }
 
 fun getReusableBuffer(rawBodySize: Int): ByteBuffer {
-    var bodyBuffer = TL_ENCODING_BUFFER.get()
+    var bodyBuffer = TL_ENCODING_BUFFER.get()!!
     // Resize the buffer if it's smaller than needed
-    if (bodyBuffer!!.capacity() < rawBodySize) {
-        // Allocate a new buffer and replace the old one in the ThreadLocal
+    if (bodyBuffer.capacity() < rawBodySize) {
+        // Allocate a new buffer; avoid pinning oversized buffers permanently per thread
         bodyBuffer = ByteBuffer.allocate(rawBodySize).order(ByteOrder.LITTLE_ENDIAN)
-        TL_ENCODING_BUFFER.set(bodyBuffer)
+        if (rawBodySize <= MAX_RETAINED_TL_BUFFER_BYTES) {
+            TL_ENCODING_BUFFER.set(bodyBuffer)
+        }
     }
     // Reset the buffer before reuse
     bodyBuffer.clear()
@@ -368,7 +375,7 @@ fun decodeStrokePoints(bytes: ByteArray): List<StrokePoint> {
             require(bytes.size > HEADER_SIZE + 4) { "Truncated (missing raw size)" }
             val rawSize = ByteBuffer.wrap(bytes, HEADER_SIZE, 4)
                 .order(ByteOrder.LITTLE_ENDIAN).int
-            require(rawSize > 0) { "Invalid raw size $rawSize" }
+            require(rawSize in 1..MAX_DECOMPRESSED_STROKE_BYTES) { "Invalid raw size $rawSize" }
             val compressedDataOffset = HEADER_SIZE + 4
             val compressedLen = bytes.size - compressedDataOffset
             require(compressedLen > 0) { "No compressed data" }
@@ -377,7 +384,7 @@ fun decodeStrokePoints(bytes: ByteArray): List<StrokePoint> {
                 offset = compressedDataOffset,
                 originalSize = rawSize
             )
-            ByteBuffer.wrap(decompressed).order(ByteOrder.LITTLE_ENDIAN)
+            ByteBuffer.wrap(decompressed, 0, rawSize).order(ByteOrder.LITTLE_ENDIAN)
         }
 
         else -> error("Unknown compression flag $compressionFlag")

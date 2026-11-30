@@ -83,11 +83,7 @@ fun StorageInfoCard(
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(20.dp),
-                        color = EInkTheme.Colors.primary,
-                        strokeWidth = 2.dp
-                    )
+                    EinkLoadingDotsInline(color = EInkTheme.Colors.primary)
                     Spacer(modifier = Modifier.width(12.dp))
                     Text(
                         text = "Calculating storage...",

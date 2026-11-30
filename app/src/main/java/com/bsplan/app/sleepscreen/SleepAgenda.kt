@@ -78,7 +78,7 @@ object SleepAgenda {
 
     /** MainActivity.onStop: the tablet may go to sleep now. */
     fun onAppBackground(context: Context) {
-        if (isSupported && GlobalAppSettings.current.sleepScreenAgendaEnabled) requestRefresh(context, delaySeconds = 0)
+        if (isSupported && isEnabled(context)) requestRefresh(context, delaySeconds = 0)
     }
 
     /** Preferences switch. On: draw now and keep it current. Off: stop, and take the image away. */

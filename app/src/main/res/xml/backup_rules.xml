@@ -12,8 +12,13 @@
 -->
 <full-backup-content>
     <exclude domain="sharedpref" path="bsplan_google_auth.xml" />
+    <exclude domain="sharedpref" path="boox_day_google_auth.xml" />
     <exclude domain="sharedpref" path="account_secrets.xml" />
     <!-- Task sync on/off (Oct 2026): sign-in is per device -->
     <exclude domain="sharedpref" path="task_sync.xml" />
+    <!-- SAF folder URIs are device-specific persisted permissions -->
+    <exclude domain="sharedpref" path="export_folders.xml" />
+    <exclude domain="sharedpref" path="daily_notes.xml" />
     <exclude domain="file" path="pages/previews/" />
+    <exclude domain="file" path="bsplandb/backups/" />
 </full-backup-content>

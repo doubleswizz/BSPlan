@@ -8,10 +8,7 @@ import com.bsplan.app.data.datastore.AppSettings
 import com.bsplan.app.data.db.AppDatabase
 import com.bsplan.app.data.db.CalendarEventRepository
 import com.bsplan.app.data.db.LocalEventRepository
-import com.bsplan.app.sync.outlook.OutlookAuthManager
-import com.bsplan.app.sync.outlook.OutlookCalendarService
 import com.bsplan.app.sync.provider.GoogleCalendarProvider
-import com.bsplan.app.sync.provider.OutlookCalendarProvider
 import android.util.Log
 import java.time.LocalDate
 
@@ -62,19 +59,14 @@ class SyncWorker(
     private val appDatabase by lazy { AppDatabase.getDatabase(applicationContext) }
     private val accountDao by lazy { appDatabase.connectedAccountDao() }
     private val selectionDao by lazy { appDatabase.calendarSelectionDao() }
-    private val outlookAuthManager by lazy { OutlookAuthManager(applicationContext) }
-    private val outlookCalendarService by lazy { OutlookCalendarService(outlookAuthManager) }
     private val calendarSyncManager by lazy {
         CalendarSyncManager(applicationContext, authManager, calendarEventRepository)
     }
     private val googleProvider by lazy {
         GoogleCalendarProvider(applicationContext, authManager, calendarSyncManager, accountDao, calendarEventRepository)
     }
-    private val outlookProvider by lazy {
-        OutlookCalendarProvider(applicationContext, outlookAuthManager, outlookCalendarService, accountDao)
-    }
     private val multiAccountSyncManager by lazy {
-        MultiAccountSyncManager(applicationContext, googleProvider, outlookProvider, accountDao, selectionDao, calendarEventRepository)
+        MultiAccountSyncManager(applicationContext, googleProvider, accountDao, selectionDao, calendarEventRepository)
     }
     private val localEventService by lazy {
         LocalEventService(applicationContext, localEventRepository, calendarSyncManager, multiAccountSyncManager, authManager)

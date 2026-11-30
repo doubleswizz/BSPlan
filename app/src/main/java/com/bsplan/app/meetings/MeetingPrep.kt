@@ -21,7 +21,6 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import com.bsplan.app.ai.MemoPageContent
 import com.bsplan.app.ai.TaskEventMatcher
-import com.bsplan.app.booxnotes.BooxNotesIntegration
 import com.bsplan.app.data.db.AppDatabase
 import com.bsplan.app.data.db.BooxNoteIndex
 import com.bsplan.app.data.db.BooxNoteRepository
@@ -133,9 +132,20 @@ object MeetingPrepLoader {
     private suspend fun pageTop(context: Context, earlier: EarlierMeeting): Bitmap? {
         val pageId = firstPage(context, earlier) ?: return null
         val page = runCatching { MemoPageContent.renderWholePage(context, pageId) }.getOrNull() ?: return null
-        val top = Bitmap.createBitmap(page, 0, 0, page.width, minOf(page.height, page.width / 3))
+        val top = try {
+            Bitmap.createBitmap(page, 0, 0, page.width, minOf(page.height, page.width / 3))
+        } finally {
+            if (!page.isRecycled) page.recycle()
+        }
         val scale = minOf(1f, PICTURE_WIDTH.toFloat() / top.width)
-        return Bitmap.createScaledBitmap(top, maxOf(1, (top.width * scale).toInt()), maxOf(1, (top.height * scale).toInt()), true)
+        return try {
+            val scaled = Bitmap.createScaledBitmap(top, maxOf(1, (top.width * scale).toInt()), maxOf(1, (top.height * scale).toInt()), true)
+            if (scaled !== top && !top.isRecycled) top.recycle()
+            scaled
+        } catch (t: Throwable) {
+            if (!top.isRecycled) top.recycle()
+            null
+        }
     }
 
     private suspend fun lastPoints(context: Context, earlier: EarlierMeeting): List<String> {
@@ -160,11 +170,13 @@ object MeetingPrepUi {
 
     fun close() {
         event = null
+        onLeaving = {}
     }
 
     fun leave() {
-        onLeaving()
+        val leaving = onLeaving
         close()
+        leaving()
     }
 }
 
@@ -182,6 +194,14 @@ private fun PrepFlow(event: CalendarEvent) {
     var page by remember { mutableIntStateOf(1) }
 
     LaunchedEffect(Unit) { prep = MeetingPrepLoader.load(context, event) }
+    androidx.compose.runtime.DisposableEffect(prep) {
+        val bitmapToRelease = prep?.lastPicture
+        onDispose {
+            if (bitmapToRelease != null && !bitmapToRelease.isRecycled) {
+                bitmapToRelease.recycle()
+            }
+        }
+    }
     val loaded = prep ?: return
 
     val narrow = LayoutProfiles.isNarrowScreen
@@ -227,12 +247,7 @@ private fun PrepFlow(event: CalendarEvent) {
             modifier = width,
             onClose = MeetingPrepUi::close,
             onOpenLast = ::openLast,
-            onOpenNote = { index ->
-                loaded.notes.getOrNull(index)?.let { note ->
-                    MeetingPrepUi.leave()
-                    BooxNotesIntegration(context).openNote(note.uniqueId, note.nameInBoox)
-                }
-            },
+            onOpenNote = { _ -> },
             onPage = { page = it.coerceIn(1, pages) },
             onTakeNotes = ::takeNotes
         )

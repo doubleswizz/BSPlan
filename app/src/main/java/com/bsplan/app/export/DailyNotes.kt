@@ -11,7 +11,6 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.bsplan.app.data.datastore.AppSettings
-import com.bsplan.app.ocr.IndexingStatus
 import com.bsplan.app.sleepscreen.SleepAgenda
 import com.bsplan.app.today.DayDataWatcher
 import com.bsplan.app.today.DayDigestLoader
@@ -79,7 +78,7 @@ object DailyNotes {
                 val block = DailyNoteMarkdown.block(
                     digest,
                     use24Hour,
-                    memoWaitReason = IndexingStatus.waitingFor.value,
+                    memoWaitReason = null,
                     pageImages = DailyNoteMarkdown.imagesIn(existing)
                 )
                 DailyNoteMarkdown.merge(existing, block, DailyNoteMarkdown.frontMatter(digest))

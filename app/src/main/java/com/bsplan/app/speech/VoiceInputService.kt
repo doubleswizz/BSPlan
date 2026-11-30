@@ -479,16 +479,28 @@ class VoiceInputService(private val context: Context) {
             _finalResult.value = text
 
             // Accumulate text
-            val currentAccumulated = _accumulatedText.value
-            _accumulatedText.value = if (currentAccumulated.isEmpty()) {
-                text
-            } else {
-                "$currentAccumulated $text"
+            if (text.isNotEmpty()) {
+                val currentAccumulated = _accumulatedText.value
+                _accumulatedText.value = if (currentAccumulated.isEmpty()) {
+                    text
+                } else {
+                    "$currentAccumulated $text"
+                }
             }
             Log.i(TAG, "  Total accumulated: ${_accumulatedText.value.length} chars")
 
             // Clear partial since we have final
             _partialResult.value = ""
+
+            // Do not clobber Paused/Idle/AutoComplete or restart a silence timer on an already-closed mic
+            val currentState = _state.value
+            if (currentState is VoiceInputState.Paused ||
+                currentState is VoiceInputState.Idle ||
+                currentState is VoiceInputState.AutoComplete
+            ) {
+                Log.d(TAG, "Ignoring late onResults state transition while in $currentState")
+                return
+            }
 
             // Transition to silence detected (timer will auto-complete)
             _state.value = VoiceInputState.SilenceDetected

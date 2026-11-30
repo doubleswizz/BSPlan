@@ -3,19 +3,22 @@ package com.bsplan.app.ui.attention
 import android.content.Context
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.bsplan.app.booxnotes.BooxNotesAccess
 import com.bsplan.app.data.datastore.GlobalAppSettings
 import com.bsplan.app.notifications.NotificationChannelManager
 import com.bsplan.app.notifications.NotificationPermissionHelper
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /** The Settings menu entries that can need the user (Oct 2026, plan B3). */
 enum class SettingsPlace { PREFERENCES, CALENDAR_ACCOUNTS, BOOX_NOTES }
@@ -95,9 +98,14 @@ fun rememberSettingsAttention(accountsToReconnect: Int): SettingsAttention {
     val settings = GlobalAppSettings.current
     // Task Sync's needs change with its runs, also while BSPlan stays in front
     val taskSyncStatus by com.bsplan.app.tasksync.TaskSync.statusChanges.collectAsState()
-    return remember(settings, accountsToReconnect, resumes, taskSyncStatus) {
-        SettingsAttention(SettingsAttentionRules.items(inputsFor(context, accountsToReconnect)))
+    var attention by remember { mutableStateOf(SettingsAttention()) }
+    LaunchedEffect(settings, accountsToReconnect, resumes, taskSyncStatus) {
+        val computed = withContext(Dispatchers.IO) {
+            SettingsAttention(SettingsAttentionRules.items(inputsFor(context, accountsToReconnect)))
+        }
+        attention = computed
     }
+    return attention
 }
 
 private fun inputsFor(context: Context, accountsToReconnect: Int): AttentionInputs {
@@ -114,8 +122,8 @@ private fun inputsFor(context: Context, accountsToReconnect: Int): AttentionInpu
         reminderChannelsOn = channelsOn,
         batteryOk = !remindersOn || !NotificationPermissionHelper.isBooxDevice() ||
             NotificationPermissionHelper.isBatteryOptimizationExempt(context),
-        booxNotesUsed = settings.booxNotesEnabled && settings.setupChecklist.booxNotesConfigured,
-        booxNotesAccess = !settings.booxNotesEnabled || BooxNotesAccess.has(context),
+        booxNotesUsed = false,
+        booxNotesAccess = true,
         accountsToReconnect = accountsToReconnect,
         taskSyncNeeds = com.bsplan.app.tasksync.TaskSync.attentionReason(context)
     )

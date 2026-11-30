@@ -159,13 +159,13 @@ object MonthPlannerGridState {
         selectedDate: String,
         firstDayOfWeek: AppSettings.FirstDayOfWeek,
         datesWithNotes: Set<String>,
-        loadEventsForDay: suspend (String) -> List<CalendarEvent>
+        loadEventsForDay: suspend (String) -> List<CalendarEvent>,
+        loadEventsForRange: (suspend (String, String) -> Map<String, List<CalendarEvent>>)? = null
     ): MonthGridModel = withContext(Dispatchers.IO) {
         val layout = computeGridLayout(year, monthZeroBased, firstDayOfWeek)
         val gridStart = layout.gridStart
         val rowCount = layout.rowCount
         val totalCells = rowCount * 7
-        val gridEnd = gridStart.plusDays((totalCells - 1).toLong())
         val today = LocalDate.now()
         val zone = ZoneId.systemDefault()
         val weekdayHeaders = layout.weekdayHeaders
@@ -181,6 +181,9 @@ object MonthPlannerGridState {
         val yearMonth = YearMonth.of(year, monthZeroBased + 1)
         val monthStartStr = yearMonth.atDay(1).toString()
         val monthEndStr = yearMonth.atEndOfMonth().toString()
+
+        val eventsByDay: Map<String, List<CalendarEvent>>? =
+            loadEventsForRange?.invoke(monthStartStr, monthEndStr)
 
         val writtenTasksByDay = taskDao.getTasksForDateRange(monthStartStr, monthEndStr)
             .filter { it.parentTaskId == null && taskHasContent(it) }
@@ -217,7 +220,8 @@ object MonthPlannerGridState {
                 )
             }
 
-            val dayEvents = loadEventsForDay(dateStr).map { event ->
+            val rawEvents = eventsByDay?.get(dateStr) ?: if (eventsByDay != null) emptyList() else loadEventsForDay(dateStr)
+            val dayEvents = rawEvents.map { event ->
                 val prefix = if (event.isAllDay) {
                     ""
                 } else {

@@ -195,7 +195,7 @@ fun WelcomePopup(
 
                             // Encouragement text
                             Text(
-                                text = "A dot marks a setting that needs you, with the reason next to it. Settings \u2192 Help explains every feature.",
+                                text = "A dot marks a setting that needs your attention, with the reason right beside it.",
                                 fontSize = 12.sp,
                                 color = EInkTheme.Colors.darkGray,
                                 textAlign = TextAlign.Center,

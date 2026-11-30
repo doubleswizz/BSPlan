@@ -290,6 +290,11 @@ fun PreferencesDialog(
 
                         // Handwriting Language Status
                         HandwritingRecognitionSection()
+
+                        Spacer(modifier = Modifier.height(EInkTheme.Global.paddingSmall))
+
+                        // Opt-in read-only tasks feed for other apps (off by default)
+                        com.bsplan.app.share.TasksFeedSetting()
                     }
                 }
             }

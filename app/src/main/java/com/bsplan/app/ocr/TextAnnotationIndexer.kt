@@ -11,9 +11,11 @@ import com.bsplan.app.ocr.semantic.SemanticGeniusService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Indexes TextAnnotation content into the semantic extraction pipeline.
@@ -46,10 +48,14 @@ class TextAnnotationIndexer private constructor(
 
         /**
          * Get or create the singleton instance.
+         * Uses a process-lifetime IO scope so Activity/Composable disposal never stops indexing.
          */
-        fun getInstance(context: Context, scope: CoroutineScope): TextAnnotationIndexer {
+        fun getInstance(context: Context, @Suppress("UNUSED_PARAMETER") scope: CoroutineScope? = null): TextAnnotationIndexer {
             return instance ?: synchronized(this) {
-                instance ?: TextAnnotationIndexer(context.applicationContext, scope).also {
+                instance ?: TextAnnotationIndexer(
+                    context.applicationContext,
+                    CoroutineScope(SupervisorJob() + Dispatchers.IO)
+                ).also {
                     instance = it
                 }
             }
@@ -68,7 +74,8 @@ class TextAnnotationIndexer private constructor(
         val content: String
     )
 
-    // Pending indexing events
+    // Pending indexing batch (keyed by annotationId so rapid edits across boxes are never dropped)
+    private val pendingBatch = ConcurrentHashMap<String, IndexRequest>()
     private val pendingIndexRequests = MutableSharedFlow<IndexRequest>(extraBufferCapacity = 20)
 
     // Services (lazy initialized)
@@ -88,6 +95,7 @@ class TextAnnotationIndexer private constructor(
      */
     fun onAnnotationChanged(annotation: TextAnnotation) {
         if (annotation.content.isBlank()) {
+            pendingBatch.remove(annotation.id)
             // Delete from index if content is now empty
             scope.launch(Dispatchers.IO) {
                 deleteFromIndex(annotation.id, annotation.pageId)
@@ -96,9 +104,9 @@ class TextAnnotationIndexer private constructor(
         }
 
         Log.d(TAG, "Annotation changed: ${annotation.id.take(8)}... (${annotation.content.length} chars)")
-        pendingIndexRequests.tryEmit(
-            IndexRequest(annotation.id, annotation.pageId, annotation.content)
-        )
+        val request = IndexRequest(annotation.id, annotation.pageId, annotation.content)
+        pendingBatch[annotation.id] = request
+        pendingIndexRequests.tryEmit(request)
     }
 
     /**
@@ -109,6 +117,7 @@ class TextAnnotationIndexer private constructor(
      * @param pageId The page ID the annotation was on
      */
     fun onAnnotationDeleted(annotationId: String, pageId: String) {
+        pendingBatch.remove(annotationId)
         scope.launch(Dispatchers.IO) {
             deleteFromIndex(annotationId, pageId)
         }
@@ -120,11 +129,15 @@ class TextAnnotationIndexer private constructor(
 
     @OptIn(FlowPreview::class)
     private fun startProcessingLoop() {
-        scope.launch {
+        scope.launch(Dispatchers.IO) {
             pendingIndexRequests
                 .debounce(DEBOUNCE_MS)  // Wait 500ms after last change
-                .collect { request ->
-                    processAnnotation(request)
+                .collect {
+                    val batch = pendingBatch.values.toList()
+                    batch.forEach { pendingBatch.remove(it.annotationId, it) }
+                    for (request in batch) {
+                        processAnnotation(request)
+                    }
                 }
         }
     }

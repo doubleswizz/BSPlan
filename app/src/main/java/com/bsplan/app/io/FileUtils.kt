@@ -51,15 +51,14 @@ fun createFileFromContentUri(context: Context, fileUri: Uri, outputDir: File): F
 //    val fileType: String? = context.contentResolver.getType(fileUri)
 
     // Open the input stream - handle null (file deleted, virtual file, no permission, etc.)
-    val iStream: InputStream = context.contentResolver.openInputStream(fileUri)
-        ?: throw java.io.IOException("Cannot open file. It may have been deleted, moved, or is a cloud file that cannot be accessed.")
-
     fileName = sanitizeFileName(fileName)
     val outputFile = File(outputDir, fileName)
 
-    // Copy the input stream to the output file
+    val iStream: InputStream = context.contentResolver.openInputStream(fileUri)
+        ?: throw java.io.IOException("Cannot open file. It may have been deleted, moved, or is a cloud file that cannot be accessed.")
+
+    // Copy the input stream to the output file (copyStreamToFile closes iStream via .use)
     copyStreamToFile(iStream, outputFile)
-    iStream.close()
     return outputFile
 }
 
@@ -122,16 +121,10 @@ fun getPdfPageCount(uri: String): Int {
     }
 
     return try {
-        val fileDescriptor =
-            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-
-        if (fileDescriptor != null) {
+        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { fileDescriptor ->
             PdfRenderer(fileDescriptor).use { renderer ->
                 renderer.pageCount
             }
-        } else {
-            fileUtilsLog.e("File descriptor is null for URI: $uri")
-            0
         }
     } catch (e: Exception) {
         fileUtilsLog.e("Failed to open PDF: ${e.message}, for file $uri")

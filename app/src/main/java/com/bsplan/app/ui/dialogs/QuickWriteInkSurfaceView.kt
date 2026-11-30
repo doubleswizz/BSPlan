@@ -20,6 +20,8 @@ import com.bsplan.app.compat.AndroidStylusInput
 import com.bsplan.app.compat.OnyxCompat
 import com.bsplan.app.editor.DrawCanvas
 import com.bsplan.app.editor.utils.Eraser
+import com.bsplan.app.editor.utils.isColorEInkDevice
+import com.bsplan.app.editor.utils.onSurfaceInit
 import com.bsplan.app.editor.utils.setEraserTrail
 import com.onyx.android.sdk.api.device.epd.EpdController
 import com.onyx.android.sdk.api.device.epd.UpdateMode
@@ -46,7 +48,7 @@ internal class QuickWriteInkSurfaceView(context: Context) : SurfaceView(context)
         private const val STROKE_WIDTH_PX = 4.2f
         private const val PEN_REST_BLIT_DELAY_MS = 220L
         private const val UI_FLUSH_MIN_IDLE_MS = 650L
-        private const val UI_UNFREEZE_MS = 55L
+        private const val UI_UNFREEZE_MS = 300L
         private const val ERASE_RADIUS_PX = 28f
         internal const val DEFAULT_POINT_STEP_MS = 8L
         internal const val MIN_INTER_STROKE_GAP_MS = 40L
@@ -204,13 +206,17 @@ internal class QuickWriteInkSurfaceView(context: Context) : SurfaceView(context)
             val eraserPts = plist?.points?.map { InkPoint(it.x, it.y, it.timestamp) }.orEmpty()
             isStylusDown = false
             mainHandler.post {
-                if (eraserPts.isNotEmpty() && eraseStrokesNearPoints(completedStrokes, eraserPts, ERASE_RADIUS_PX)) {
+                val erased = eraserPts.isNotEmpty() && eraseStrokesNearPoints(completedStrokes, eraserPts, ERASE_RADIUS_PX)
+                if (erased) {
                     lastCompletedStrokeEndMs = completedStrokes.lastOrNull()?.lastOrNull()?.t ?: 0L
                     onStrokesUpdated?.invoke(completedStrokes.map { it.toList() })
                     renderSurface()
                     if (!androidPenBackend) {
                         reopenSessionAfterClear()
                     }
+                } else if (!androidPenBackend) {
+                    // Always reassert pen style after tail-eraser so next stroke never inherits eraser style
+                    touchHelper?.let { applyPenStyle(it) }
                 }
                 onWritingStateChanged?.invoke(false)
             }
@@ -250,6 +256,7 @@ internal class QuickWriteInkSurfaceView(context: Context) : SurfaceView(context)
     private val surfaceCallback = object : SurfaceHolder.Callback {
         override fun surfaceCreated(holder: SurfaceHolder) {
             surfaceReady = true
+            runCatching { onSurfaceInit(this@QuickWriteInkSurfaceView) }
             acquireExternalOwnership()
             renderSurface()
             if (!pausedForTextEdit) {
@@ -287,6 +294,30 @@ internal class QuickWriteInkSurfaceView(context: Context) : SurfaceView(context)
         super.onDetachedFromWindow()
     }
 
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        val helper = touchHelper ?: return
+        if (!hasWindowFocus) {
+            cancelScheduledCallbacks()
+            androidStylusInput.cancel()
+            isStylusDown = false
+            if (rawDrawingEnabled) {
+                runCatching { helper.setRawDrawingEnabled(false) }
+                rawDrawingEnabled = false
+            }
+        } else if (surfaceReady && !pausedForTextEdit && !isStylusDown) {
+            if (rawDrawingOpened && !rawDrawingEnabled) {
+                runCatching {
+                    helper.setRawDrawingEnabled(true)
+                    rawDrawingEnabled = true
+                    applyPenStyle(helper)
+                }
+            } else if (!rawDrawingOpened) {
+                openRawSession()
+            }
+        }
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val toolType = event.getToolType(event.actionIndex)
         val isStylus = toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER
@@ -316,9 +347,9 @@ internal class QuickWriteInkSurfaceView(context: Context) : SurfaceView(context)
             if (rawDrawingOpened) {
                 touchHelper?.let { helper ->
                     runCatching {
-                        applyPenStyle(helper)
                         helper.setRawDrawingEnabled(true)
                         rawDrawingEnabled = true
+                        applyPenStyle(helper)
                     }
                 }
             } else {
@@ -361,7 +392,8 @@ internal class QuickWriteInkSurfaceView(context: Context) : SurfaceView(context)
                 host.postInvalidate()
                 if (host.width > 0 && host.height > 0) {
                     runCatching {
-                        EpdController.refreshScreenRegion(host, 0, 0, host.width, host.height, UpdateMode.DU)
+                        val flushMode = if (isColorEInkDevice()) UpdateMode.GU else UpdateMode.DU
+                        EpdController.refreshScreenRegion(host, 0, 0, host.width, host.height, flushMode)
                     }
                 }
             }
@@ -421,12 +453,13 @@ internal class QuickWriteInkSurfaceView(context: Context) : SurfaceView(context)
 
         runCatching {
             helper.debugLog(false)
-            helper.setLimitRect(mutableListOf(Rect(0, 0, width, height)))
+            helper.setLimitRect(mutableListOf(Rect(0, 0, width, height))).setExcludeRect(emptyList())
             helper.openRawDrawing()
+            runCatching { helper.enableSideBtnErase(true) }
             rawDrawingOpened = true
-            applyPenStyle(helper)
             helper.setRawDrawingEnabled(true)
             rawDrawingEnabled = true
+            applyPenStyle(helper)
         }.onFailure { t ->
             Log.w(TAG, "Failed to open QuickWrite TouchHelper: ${t.message}", t)
             rawDrawingOpened = false

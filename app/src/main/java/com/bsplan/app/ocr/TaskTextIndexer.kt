@@ -11,6 +11,7 @@ import com.bsplan.app.ocr.semantic.SemanticGeniusService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.launch
@@ -48,10 +49,15 @@ class TaskTextIndexer private constructor(
 
         /**
          * Get or create the singleton instance.
+         * Uses a process-lifetime SupervisorJob + Dispatchers.IO scope so leaving a Composable
+         * never cancels the background indexing pipeline.
          */
-        fun getInstance(context: Context, scope: CoroutineScope): TaskTextIndexer {
+        fun getInstance(context: Context, @Suppress("UNUSED_PARAMETER") scope: CoroutineScope? = null): TaskTextIndexer {
             return instance ?: synchronized(this) {
-                instance ?: TaskTextIndexer(context.applicationContext, scope).also {
+                instance ?: TaskTextIndexer(
+                    context.applicationContext,
+                    CoroutineScope(SupervisorJob() + Dispatchers.IO)
+                ).also {
                     instance = it
                 }
             }
@@ -82,7 +88,6 @@ class TaskTextIndexer private constructor(
     private val taskDao: TaskDao by lazy { AppDatabase.getDatabase(context).taskDao() }
     private val ocrRepository: UnifiedOcrRepository by lazy { UnifiedOcrRepository(context) }
     private val semanticGeniusService: SemanticGeniusService by lazy { SemanticGeniusService(context) }
-    private val quotaManager: OcrQuotaManager by lazy { OcrQuotaManager(context) }
 
     init {
         startProcessingLoop()
@@ -120,7 +125,7 @@ class TaskTextIndexer private constructor(
 
     @OptIn(FlowPreview::class)
     private fun startProcessingLoop() {
-        scope.launch {
+        scope.launch(Dispatchers.IO) {
             pendingIndexRequests
                 .debounce(DEBOUNCE_MS)  // Wait 500ms after last change
                 .collect {
@@ -192,12 +197,6 @@ class TaskTextIndexer private constructor(
                 sourcePath = null,
                 sourceDate = dayDate
             )
-
-            // Track quota for new pages
-            if (isNewPage) {
-                quotaManager.recordNewPageIndexed(OcrSource.TASK)
-                Log.d(TAG, "Quota: recorded new Task page indexed")
-            }
 
             val elapsed = System.currentTimeMillis() - startTime
             Log.i(TAG, "Task page indexed: $dayDate/$taskPageIndex (${elapsed}ms, " +

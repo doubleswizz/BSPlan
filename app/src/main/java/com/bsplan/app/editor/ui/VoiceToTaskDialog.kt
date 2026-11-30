@@ -29,7 +29,6 @@ import com.bsplan.app.ui.theme.EInkTheme
 import com.bsplan.app.ai.TaskAiService
 import com.bsplan.app.data.datastore.GlobalAppSettings
 import com.bsplan.app.data.datastore.VoiceTextMode
-import com.bsplan.app.speech.AudioRecorder
 import com.bsplan.app.speech.StartResult
 import com.bsplan.app.speech.TranscriptionResult
 import com.bsplan.app.speech.TranscriptionService
@@ -87,26 +86,14 @@ fun VoiceToTaskDialog(
     // TRANSCRIPTION SERVICE (THE unified voice-to-text service)
     // ═══════════════════════════════════════════════════════════════════════════
 
-    val audioRecorder = remember { AudioRecorder(context) }
-    val transcriptionService = remember { TranscriptionService(context, audioRecorder) }
+    val transcriptionService = remember { TranscriptionService(context) }
 
     // TranscriptionService state
     val transcriptionState by transcriptionService.state.collectAsState()
-    val activeSource by transcriptionService.activeSource.collectAsState()
 
-    // AudioRecorder state (for waveform visualization in Gemini mode)
-    val recorderState by audioRecorder.state.collectAsState()
-    val rmsLevel by audioRecorder.rmsLevel.collectAsState()
-
-    // SpeechRecognizer state (for waveform visualization in SpeechRecognizer mode)
+    // SpeechRecognizer state (for waveform visualization)
     val speechRecognizerState by transcriptionService.speechRecognizerState.collectAsState()
-    val speechRecognizerRmsLevel by transcriptionService.speechRecognizerRmsLevel.collectAsState()
-
-    // Effective state based on active source (use correct service's state)
-    val effectiveRmsLevel = when (activeSource) {
-        TranscriptionSource.SPEECH_RECOGNIZER -> speechRecognizerRmsLevel
-        else -> rmsLevel
-    }
+    val effectiveRmsLevel by transcriptionService.speechRecognizerRmsLevel.collectAsState()
 
     // ═══════════════════════════════════════════════════════════════════════════
     // DIALOG STATES
@@ -114,17 +101,17 @@ fun VoiceToTaskDialog(
 
     var showSettingsDialog by remember { mutableStateOf(false) }
 
-    // AI processing state with stage tracking for user feedback
+    // Processing state with stage tracking for user feedback
     var isAiProcessing by remember { mutableStateOf(false) }
     var aiProcessingStage by remember { mutableStateOf("") }
     var aiError by remember { mutableStateOf<String?>(null) }
 
-    // Status message - use correct state based on activeSource (technical message only)
+    // Status message
     val statusMessage = when {
         isAiProcessing -> aiProcessingStage.ifEmpty { "Processing..." }
         aiError != null -> aiError!!
         transcriptionState == TranscriptionState.PROCESSING -> "Processing transcription..."
-        activeSource == TranscriptionSource.SPEECH_RECOGNIZER -> when (speechRecognizerState) {
+        else -> when (speechRecognizerState) {
             VoiceInputState.Idle -> "Getting microphone ready..."
             VoiceInputState.Listening -> "Listening — speak now"
             VoiceInputState.Speaking -> "Hearing you clearly..."
@@ -134,49 +121,22 @@ fun VoiceToTaskDialog(
             VoiceInputState.AutoComplete -> "Almost done..."
             is VoiceInputState.Error -> (speechRecognizerState as VoiceInputState.Error).message
         }
-        else -> when (recorderState) {
-            is AudioRecorder.State.Idle -> "Getting microphone ready..."
-            is AudioRecorder.State.Recording -> "Listening — speak now"
-            is AudioRecorder.State.Speaking -> "Hearing you clearly..."
-            is AudioRecorder.State.SilenceDetected -> "Finishing up..."
-            is AudioRecorder.State.Processing -> "Preparing audio..."
-            is AudioRecorder.State.Error -> (recorderState as AudioRecorder.State.Error).message
-        }
     }
 
-    // Effective recording state based on active source (for button states)
-    val isEffectivelyRecording = when (activeSource) {
-        TranscriptionSource.SPEECH_RECOGNIZER ->
-            speechRecognizerState is VoiceInputState.Listening ||
-            speechRecognizerState is VoiceInputState.Speaking ||
-            speechRecognizerState is VoiceInputState.SilenceDetected
-        else ->
-            recorderState is AudioRecorder.State.Recording ||
-            recorderState is AudioRecorder.State.Speaking ||
-            recorderState is AudioRecorder.State.SilenceDetected
-    }
+    val isEffectivelyRecording =
+        speechRecognizerState is VoiceInputState.Listening ||
+        speechRecognizerState is VoiceInputState.Speaking ||
+        speechRecognizerState is VoiceInputState.SilenceDetected
 
-    val isEffectivelyPaused = when (activeSource) {
-        TranscriptionSource.SPEECH_RECOGNIZER ->
-            speechRecognizerState is VoiceInputState.Paused ||
-            (speechRecognizerState is VoiceInputState.Idle && !isAiProcessing)
-        else ->
-            recorderState is AudioRecorder.State.Idle && !isAiProcessing
-    }
+    val isEffectivelyPaused =
+        speechRecognizerState is VoiceInputState.Paused ||
+        (speechRecognizerState is VoiceInputState.Idle && !isAiProcessing)
 
-    val hasEffectiveError = when (activeSource) {
-        TranscriptionSource.SPEECH_RECOGNIZER ->
-            aiError != null || speechRecognizerState is VoiceInputState.Error
-        else ->
-            aiError != null || recorderState is AudioRecorder.State.Error
-    }
+    val hasEffectiveError =
+        aiError != null || speechRecognizerState is VoiceInputState.Error
 
-    val isEffectivelyProcessing = when (activeSource) {
-        TranscriptionSource.SPEECH_RECOGNIZER ->
-            isAiProcessing || speechRecognizerState is VoiceInputState.Processing
-        else ->
-            isAiProcessing || recorderState is AudioRecorder.State.Processing
-    }
+    val isEffectivelyProcessing =
+        isAiProcessing || speechRecognizerState is VoiceInputState.Processing
 
     // Show fun messages during AI processing OR transcription processing
     val showFunMessage = isAiProcessing || transcriptionState == TranscriptionState.PROCESSING
@@ -257,7 +217,7 @@ fun VoiceToTaskDialog(
 
     // Auto-start recording after dialog opens
     LaunchedEffect(hasPermission) {
-        if (hasPermission && AudioRecorder.isAvailable(context)) {
+        if (hasPermission && transcriptionService.isSpeechRecognitionAvailable()) {
             delay(500)
             startRecording()
         }
@@ -325,7 +285,7 @@ fun VoiceToTaskDialog(
                             micAsk.request()
                         }
                     )
-                } else if (!AudioRecorder.isAvailable(context)) {
+                } else if (!transcriptionService.isSpeechRecognitionAvailable()) {
                     // Not available
                     VoiceTaskNotAvailableContent()
                 } else {
@@ -338,14 +298,12 @@ fun VoiceToTaskDialog(
                         isProcessing = isEffectivelyProcessing,
                         hasError = hasEffectiveError,
                         showFunMessage = showFunMessage,
-                        voiceInputState = if (activeSource == TranscriptionSource.SPEECH_RECOGNIZER) speechRecognizerState else null,
-                        recorderState = if (activeSource != TranscriptionSource.SPEECH_RECOGNIZER) recorderState else null,
+                        voiceInputState = speechRecognizerState,
                         onPause = { transcriptionService.pause() },
                         onResume = { transcriptionService.resume() },
                         onRestart = {
                             aiError = null
                             transcriptionService.cancel()
-                            audioRecorder.clearData()
                             startRecording()
                         }
                     )
@@ -462,8 +420,7 @@ private fun VoiceTaskInputContent(
     isProcessing: Boolean,
     hasError: Boolean,
     showFunMessage: Boolean,
-    voiceInputState: VoiceInputState?,  // Non-null when using SpeechRecognizer
-    recorderState: AudioRecorder.State?, // Non-null when using AudioRecorder/Gemini
+    voiceInputState: VoiceInputState,
     onPause: () -> Unit,
     onResume: () -> Unit,
     onRestart: () -> Unit
@@ -484,7 +441,6 @@ private fun VoiceTaskInputContent(
             VoiceTaskWaveformCanvas(
                 rmsLevel = rmsLevel,
                 voiceInputState = voiceInputState,
-                recorderState = recorderState,
                 isProcessing = isProcessing,
                 modifier = Modifier.fillMaxSize()
             )
@@ -639,33 +595,13 @@ private fun VoiceTaskInputContent(
 @Composable
 private fun VoiceTaskWaveformCanvas(
     rmsLevel: Float,
-    voiceInputState: VoiceInputState?,  // Non-null when using SpeechRecognizer
-    recorderState: AudioRecorder.State?, // Non-null when using AudioRecorder/Gemini
+    voiceInputState: VoiceInputState,
     isProcessing: Boolean,
     modifier: Modifier = Modifier
 ) {
-    // Map state to VoiceInputState for WaveformCanvas
-    // Use VoiceInputState directly if available, otherwise map from AudioRecorder.State
-    val mappedState = if (voiceInputState != null) {
-        // SpeechRecognizer mode - use state directly
-        voiceInputState
-    } else {
-        // AudioRecorder/Gemini mode - map to VoiceInputState
-        when {
-            isProcessing -> VoiceInputState.Processing
-            recorderState is AudioRecorder.State.Speaking -> VoiceInputState.Speaking
-            recorderState is AudioRecorder.State.Recording -> VoiceInputState.Listening
-            recorderState is AudioRecorder.State.SilenceDetected -> VoiceInputState.SilenceDetected
-            recorderState is AudioRecorder.State.Error -> VoiceInputState.Error(
-                (recorderState as AudioRecorder.State.Error).message
-            )
-            else -> VoiceInputState.Idle
-        }
-    }
-
     WaveformCanvas(
         rmsLevel = rmsLevel,
-        state = mappedState,
+        state = if (isProcessing) VoiceInputState.Processing else voiceInputState,
         modifier = modifier
     )
 }

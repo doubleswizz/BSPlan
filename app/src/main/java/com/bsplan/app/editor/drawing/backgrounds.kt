@@ -195,19 +195,10 @@ fun drawBackgroundImages(
     repeat: Boolean = false,
 ) {
     try {
-        val imageBitmap = when (backgroundImage) {
-            "iris" -> {
-                val resId = R.drawable.iris
-                ImageBitmap.imageResource(context.resources, resId).asAndroidBitmap()
-            }
-
-            else -> {
-                if (page != null) {
-                    page.getOrLoadBackground(backgroundImage, -1, scale)
-                } else {
-                    loadBackgroundBitmap(backgroundImage, -1, scale)
-                }
-            }
+        val imageBitmap = if (page != null) {
+            page.getOrLoadBackground(backgroundImage, -1, scale)
+        } else {
+            loadBackgroundBitmap(backgroundImage, -1, scale)
         }
 
         if (imageBitmap != null) {

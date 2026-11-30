@@ -57,9 +57,14 @@ object VoiceEventParser {
         var isAllDay = true
 
         val rangeRegex = Regex(
-            """\b(?:from\s+)?(\d{1,2})(?::(\d{2}))?\s*([aApP]\.?[mM]\.?)?\s*(?:-|–|\bto\b)\s*(\d{1,2})(?::(\d{2}))?\s*([aApP]\.?[mM]\.?)\b"""
+            """\b(?:from\s+)?(\d{1,2})(?::(\d{2}))?\s*([aApP]\.?[mM]\.?)?\s*(?:-|–|\bto\b)\s*(\d{1,2})(?::(\d{2}))?\s*([aApP]\.?[mM]\.?)?\b"""
         )
-        val rangeMatch = rangeRegex.find(working)
+        val rangeMatch = rangeRegex.find(working)?.takeIf { match ->
+            // Require at least one meridiem OR colon-formatted time (e.g. 14:00 - 15:30) so plain numbers like "3-5 items" don't false-match
+            match.groupValues[3].isNotBlank() ||
+                match.groupValues[6].isNotBlank() ||
+                (match.groupValues[2].isNotBlank() && match.groupValues[5].isNotBlank())
+        }
         if (rangeMatch != null) {
             val h1 = rangeMatch.groupValues[1].toIntOrNull() ?: 9
             val m1 = (rangeMatch.groupValues[2].toIntOrNull() ?: 0).coerceIn(0, 59)
@@ -67,28 +72,60 @@ object VoiceEventParser {
             val h2 = rangeMatch.groupValues[4].toIntOrNull() ?: 10
             val m2 = (rangeMatch.groupValues[5].toIntOrNull() ?: 0).coerceIn(0, 59)
             val mer2 = rangeMatch.groupValues[6].replace(".", "").lowercase(Locale.US)
-            startHour = to24Hour(h1, mer1.ifEmpty { mer2 })
+            val inferredMer1 = when {
+                mer1.isNotEmpty() -> mer1
+                mer2.startsWith("p") && h1 in 1..11 && h2 in 1..11 && h1 > h2 -> "am" // e.g., "11 to 1pm" -> 11am-1pm
+                else -> mer2
+            }
+            val inferredMer2 = mer2.ifEmpty { mer1 }
+            startHour = to24Hour(h1, inferredMer1)
             startMinute = m1
-            endHour = to24Hour(h2, mer2)
+            endHour = to24Hour(h2, inferredMer2)
             endMinute = m2
-            durationMinutes = ((endHour * 60 + endMinute) - (startHour * 60 + startMinute)).coerceAtLeast(15)
+            val rawDiff = (endHour * 60 + endMinute) - (startHour * 60 + startMinute)
+            durationMinutes = (if (rawDiff <= 0) rawDiff + 1440 else rawDiff).coerceAtLeast(15)
             isAllDay = false
             working = working.removeRange(rangeMatch.range)
         } else {
-            val singleRegex = Regex("""(?:\bat\s+)?\b(\d{1,2})(?::(\d{2}))?\s*([aApP]\.?[mM]\.?)\b""")
-            val singleMatch = singleRegex.find(working)
-            if (singleMatch != null) {
-                val h = singleMatch.groupValues[1].toIntOrNull() ?: 9
-                val m = (singleMatch.groupValues[2].toIntOrNull() ?: 0).coerceIn(0, 59)
-                val mer = singleMatch.groupValues[3].replace(".", "").lowercase(Locale.US)
-                startHour = to24Hour(h, mer)
-                startMinute = m
-                val endTotal = (startHour * 60 + startMinute + 60) % 1440
-                endHour = endTotal / 60
-                endMinute = endTotal % 60
-                durationMinutes = 60
-                isAllDay = false
-                working = working.removeRange(singleMatch.range)
+            val namedTimeRegex = Regex("""(?:\bat\s+)?\b(noon|midnight)\b""", RegexOption.IGNORE_CASE)
+            val namedMatch = namedTimeRegex.find(working)
+            val singleAmPmRegex = Regex("""(?:\bat\s+)?\b(\d{1,2})(?::(\d{2}))?\s*([aApP]\.?[mM]\.?)\b""")
+            val single24hRegex = Regex("""(?:\bat\s+)?\b([01]?\d|2[0-3]):([0-5]\d)\b""")
+            val singleMatch = singleAmPmRegex.find(working)
+            val match24h = if (singleMatch == null) single24hRegex.find(working) else null
+            when {
+                namedMatch != null -> {
+                    startHour = if (namedMatch.groupValues[1].equals("noon", ignoreCase = true)) 12 else 0
+                    startMinute = 0
+                    endHour = (startHour + 1) % 24
+                    endMinute = 0
+                    durationMinutes = 60
+                    isAllDay = false
+                    working = working.removeRange(namedMatch.range)
+                }
+                singleMatch != null -> {
+                    val h = singleMatch.groupValues[1].toIntOrNull() ?: 9
+                    val m = (singleMatch.groupValues[2].toIntOrNull() ?: 0).coerceIn(0, 59)
+                    val mer = singleMatch.groupValues[3].replace(".", "").lowercase(Locale.US)
+                    startHour = to24Hour(h, mer)
+                    startMinute = m
+                    val endTotal = (startHour * 60 + startMinute + 60) % 1440
+                    endHour = endTotal / 60
+                    endMinute = endTotal % 60
+                    durationMinutes = 60
+                    isAllDay = false
+                    working = working.removeRange(singleMatch.range)
+                }
+                match24h != null -> {
+                    startHour = (match24h.groupValues[1].toIntOrNull() ?: 9).coerceIn(0, 23)
+                    startMinute = (match24h.groupValues[2].toIntOrNull() ?: 0).coerceIn(0, 59)
+                    val endTotal = (startHour * 60 + startMinute + 60) % 1440
+                    endHour = endTotal / 60
+                    endMinute = endTotal % 60
+                    durationMinutes = 60
+                    isAllDay = false
+                    working = working.removeRange(match24h.range)
+                }
             }
         }
 
@@ -123,11 +160,17 @@ object VoiceEventParser {
             "sunday" to DayOfWeek.SUNDAY
         )
         for ((name, dow) in days) {
-            val regex = Regex("""\b(?:this\s+|next\s+|on\s+)?$name\b""", RegexOption.IGNORE_CASE)
-            if (regex.containsMatchIn(text)) {
-                var candidate = from.plusDays(1)
+            val regex = Regex("""\b(this\s+|next\s+|on\s+)?$name\b""", RegexOption.IGNORE_CASE)
+            val match = regex.find(text)
+            if (match != null) {
+                val prefix = match.groupValues[1].trim().lowercase(Locale.US)
+                var candidate = if (prefix == "this" && from.dayOfWeek == dow) from else from.plusDays(1)
                 while (candidate.dayOfWeek != dow) {
                     candidate = candidate.plusDays(1)
+                }
+                // "next Friday" when Friday is still ahead in the current week means the following week
+                if (prefix == "next" && from.dayOfWeek.value < dow.value) {
+                    candidate = candidate.plusWeeks(1)
                 }
                 return candidate to regex
             }

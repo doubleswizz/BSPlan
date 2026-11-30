@@ -90,10 +90,10 @@ fun SettingsMenu(
 
     // Keep DrawCanvas raw drawing paused while the dropdown is open so E-Ink doesn't re-freeze over it.
     DisposableEffect(Unit) {
-        DrawCanvas.mainScreenModalVisible.value = true
+        DrawCanvas.acquireModalBlock("settings_menu")
         DrawCanvas.forceUnfreeze()
         onDispose {
-            DrawCanvas.mainScreenModalVisible.value = false
+            DrawCanvas.releaseModalBlock("settings_menu")
         }
     }
 
@@ -168,11 +168,6 @@ fun SettingsMenu(
             // DATA SECTION
             SectionHeader("Data")
             SettingsMenuItemWithIcon("Data & Backup", Icons.Default.CloudSync) { onDataBackup() }
-            // Reads memos and tasks for handwriting search
-            SettingsMenuItemWithIcon("Handwriting Search", Icons.Default.Search) {
-                com.bsplan.app.ui.dialogs.BooxNotesPlaces.settingsPage = com.bsplan.app.ui.dialogs.BooxNotesPlaces.SettingsPage.HANDWRITING
-                onBooxNotesSettings()
-            }
 
             MenuDivider()
 

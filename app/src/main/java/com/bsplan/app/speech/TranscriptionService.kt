@@ -15,8 +15,7 @@ import kotlinx.coroutines.flow.asStateFlow
  * recognition service.
  */
 class TranscriptionService(
-    private val context: Context,
-    private val audioRecorder: AudioRecorder
+    private val context: Context
 ) {
     companion object {
         private const val TAG = "TranscriptionService"
@@ -212,10 +211,8 @@ class TranscriptionService(
      * Release all resources. Call when dialog is dismissed.
      */
     fun release() {
-        audioRecorder.setOnAutoCompleteListener(null)
         voiceInputService.setOnAutoCompleteListener(null)
         voiceInputService.destroy()
-        audioRecorder.release()
         _state.value = TranscriptionState.IDLE
         _activeSource.value = null
         Log.d(TAG, "TranscriptionService released")
@@ -275,21 +272,3 @@ enum class TranscriptionState {
     /** Error occurred */
     ERROR
 }
-
-// ═════════════════════════════════════════════════════════════════════════════════
-// PROMPTS
-// ═════════════════════════════════════════════════════════════════════════════════
-
-private const val TRANSCRIPTION_SYSTEM_PROMPT = """
-You are a speech-to-text transcription system.
-Transcribe the user's speech accurately and completely.
-
-RULES:
-- Output ONLY the transcription - no explanations, no formatting
-- Preserve the user's exact words
-- Include filler words (um, uh) only if they're significant
-- Do NOT interpret or parse the content - just transcribe
-- If you can't understand part of the audio, write [unclear]
-
-OUTPUT: Plain text transcription only.
-"""

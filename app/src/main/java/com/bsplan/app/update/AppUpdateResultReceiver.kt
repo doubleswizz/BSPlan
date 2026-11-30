@@ -1,16 +1,24 @@
 package com.bsplan.app.update
 
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.os.Build
 import android.util.Log
+import androidx.core.app.NotificationCompat
+import com.bsplan.app.R
+import com.bsplan.app.notifications.NotificationChannelManager
+import com.bsplan.app.notifications.NotificationPermissionHelper
 
 /**
- * The install session's result (Oct 2026, see [AppUpdateInstaller]). Android asking for the user's
- * confirmation arrives here as STATUS_PENDING_USER_ACTION with the screen to show; BSPlan is in
- * front, so it may open it. On success Android has already stopped the app.
+ * The install session's result (see [AppUpdateInstaller]). Android asking for the user's
+ * confirmation arrives here as STATUS_PENDING_USER_ACTION with the screen to show.
+ * On Android 12+, if BSPlan was backgrounded during download and Background Activity Launch (BAL)
+ * blocks startActivity(), we defer the intent for [AppUpdateGate.onResume] and post a tap-to-install
+ * notification instead of failing the update.
  */
 class AppUpdateResultReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -29,15 +37,49 @@ class AppUpdateResultReceiver : BroadcastReceiver() {
                     AppUpdateGate.fail("The update couldn't be installed.")
                     return
                 }
+                val launchIntent = Intent(confirm).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 try {
-                    context.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    context.startActivity(launchIntent)
                 } catch (e: Exception) {
-                    Log.e(TAG, "Could not show the install confirmation: ${e.message}")
-                    AppUpdateGate.fail("The update couldn't be installed.")
+                    Log.w(TAG, "Direct install confirmation blocked (${e.javaClass.simpleName}); deferring to resume & notification")
+                    AppUpdateGate.deferInstallConfirmation(launchIntent)
+                    postInstallReadyNotification(context, launchIntent)
                 }
             }
-            PackageInstaller.STATUS_SUCCESS -> Unit
+            PackageInstaller.STATUS_SUCCESS -> {
+                runCatching {
+                    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    nm?.cancel(NOTIFICATION_ID_UPDATE_READY)
+                }
+            }
             else -> AppUpdateGate.fail(messageFor(status))
+        }
+    }
+
+    private fun postInstallReadyNotification(context: Context, confirmIntent: Intent) {
+        if (!NotificationPermissionHelper.hasNotificationPermission(context)) return
+        runCatching {
+            val pending = PendingIntent.getActivity(
+                context,
+                NOTIFICATION_ID_UPDATE_READY,
+                confirmIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val notification = NotificationCompat.Builder(
+                context,
+                NotificationChannelManager.CHANNEL_ID_EVENT_REMINDERS
+            )
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle("BSPlan update ready")
+                .setContentText("Tap to finish installing the update.")
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .setContentIntent(pending)
+                .build()
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIFICATION_ID_UPDATE_READY, notification)
+        }.onFailure { e ->
+            Log.w(TAG, "Failed to post update notification: ${e.message}")
         }
     }
 
@@ -53,5 +95,6 @@ class AppUpdateResultReceiver : BroadcastReceiver() {
 
     private companion object {
         const val TAG = "AppUpdateResult"
+        const val NOTIFICATION_ID_UPDATE_READY = 39001
     }
 }

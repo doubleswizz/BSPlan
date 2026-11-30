@@ -92,11 +92,11 @@ class PageView(
     private var loadingJob: Job? = null
 
     @Volatile
-    var windowedBitmap = createBitmap(viewWidth, viewHeight)
+    lateinit var windowedBitmap: Bitmap
         private set
 
     @Volatile
-    var windowedCanvas = Canvas(windowedBitmap)
+    lateinit var windowedCanvas: Canvas
         private set
 
     /** TASKS-ONLY: Row indices (0-9) of completed tasks. Strokes in these rows
@@ -331,7 +331,7 @@ class PageView(
 
     private fun recreateCanvas() {
         // OPTIMIZATION: Reuse existing bitmap if dimensions match to avoid memory churn
-        if (windowedBitmap.width != viewWidth || windowedBitmap.height != viewHeight) {
+        if (!::windowedBitmap.isInitialized || windowedBitmap.width != viewWidth || windowedBitmap.height != viewHeight) {
             windowedBitmap = createBitmap(viewWidth, viewHeight)
             windowedCanvas = Canvas(windowedBitmap)
         } else {

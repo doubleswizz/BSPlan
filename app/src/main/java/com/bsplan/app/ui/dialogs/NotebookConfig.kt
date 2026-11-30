@@ -398,11 +398,7 @@ fun ActionButton(
         contentAlignment = Alignment.Center
     ) {
         if (isLoading) {
-            CircularProgressIndicator(
-                modifier = Modifier.size(18.dp),
-                color = contentColor,
-                strokeWidth = 2.dp
-            )
+            com.bsplan.app.ui.components.EinkLoadingDotsInline(color = contentColor)
         } else {
             Text(
                 text = text,

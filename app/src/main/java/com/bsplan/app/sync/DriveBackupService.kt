@@ -85,7 +85,7 @@ class DriveBackupService(private val context: Context) {
      */
     sealed class UploadResult {
         data class Success(val fileId: String, val fileName: String) : UploadResult()
-        data class Error(val message: String) : UploadResult()
+        data class Error(val message: String, val retryable: Boolean = true) : UploadResult()
     }
 
     /**
@@ -131,9 +131,13 @@ class DriveBackupService(private val context: Context) {
             } else {
                 UploadResult.Error("Upload returned no file ID")
             }
+        } catch (e: GoogleJsonResponseException) {
+            val retryable = e.statusCode >= 500 || e.statusCode == 429
+            Log.e(TAG, "Upload failed (HTTP ${e.statusCode}, retryable=$retryable): ${e.message}", e)
+            UploadResult.Error(e.message ?: "Google Drive error (${e.statusCode})", retryable = retryable)
         } catch (e: Exception) {
             Log.e(TAG, "Upload failed: ${e.message}", e)
-            UploadResult.Error(e.message ?: "Unknown upload error")
+            UploadResult.Error(e.message ?: "Unknown upload error", retryable = true)
         }
     }
 
@@ -218,31 +222,69 @@ class DriveBackupService(private val context: Context) {
     }
 
     /**
+     * Result of streaming download operation to a temporary file.
+     * Caller owns [file] on [Success] and must delete it when done.
+     */
+    sealed class DownloadFileResult {
+        data class Success(val file: java.io.File) : DownloadFileResult()
+        data class Error(val message: String) : DownloadFileResult()
+    }
+
+    /**
+     * Stream a backup file from Google Drive directly to a temporary cache file without loading
+     * the entire JSON into heap memory. Deletes the temp file on error or coroutine cancellation.
+     */
+    suspend fun downloadBackupToFile(fileId: String): DownloadFileResult {
+        val dir = java.io.File(context.cacheDir, "drive_restore_downloads").apply { mkdirs() }
+        val tmpFile = java.io.File(dir, "drive_backup_${System.currentTimeMillis()}.json")
+        var handedOver = false
+        return try {
+            val result = withContext(Dispatchers.IO) {
+                val drive = getDriveService()
+                    ?: return@withContext DownloadFileResult.Error("Not signed in to Google")
+
+                Log.i(TAG, "Streaming backup to temp file: $fileId")
+                java.io.FileOutputStream(tmpFile).use { out ->
+                    drive.files().get(fileId).executeMediaAndDownloadTo(out)
+                }
+                Log.i(TAG, "Downloaded backup to temp file: ${tmpFile.length()} bytes")
+                DownloadFileResult.Success(tmpFile)
+            }
+            if (result is DownloadFileResult.Success) {
+                handedOver = true
+            }
+            result
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Streaming download failed: ${e.message}", e)
+            DownloadFileResult.Error(e.message ?: "Unknown download error")
+        } finally {
+            if (!handedOver && tmpFile.exists()) {
+                tmpFile.delete()
+            }
+        }
+    }
+
+    /**
      * Download a backup file from Google Drive.
      *
      * @param fileId The Google Drive file ID of the backup to download
      * @return DownloadResult with the JSON content or error
      */
     suspend fun downloadBackup(fileId: String): DownloadResult = withContext(Dispatchers.IO) {
-        try {
-            val drive = getDriveService()
-            if (drive == null) {
-                return@withContext DownloadResult.Error("Not signed in to Google")
+        when (val result = downloadBackupToFile(fileId)) {
+            is DownloadFileResult.Success -> {
+                try {
+                    val content = result.file.readText(Charsets.UTF_8)
+                    DownloadResult.Success(content)
+                } catch (e: Exception) {
+                    DownloadResult.Error(e.message ?: "Failed to read downloaded backup")
+                } finally {
+                    result.file.delete()
+                }
             }
-
-            Log.i(TAG, "Downloading backup: $fileId")
-
-            val outputStream = ByteArrayOutputStream()
-            drive.files().get(fileId)
-                .executeMediaAndDownloadTo(outputStream)
-
-            val content = outputStream.toString(Charsets.UTF_8.name())
-            Log.i(TAG, "Downloaded backup: ${content.length} characters")
-
-            DownloadResult.Success(content)
-        } catch (e: Exception) {
-            Log.e(TAG, "Download failed: ${e.message}", e)
-            DownloadResult.Error(e.message ?: "Unknown download error")
+            is DownloadFileResult.Error -> DownloadResult.Error(result.message)
         }
     }
 
@@ -694,6 +736,8 @@ class DriveBackupService(private val context: Context) {
         backup: FullBackupInfo,
         downloadDir: java.io.File
     ): Result<Pair<java.io.File, java.io.File>> = withContext(Dispatchers.IO) {
+        val dbFile = java.io.File(downloadDir, "${backup.fileName}_db.sqlite3")
+        val metaFile = java.io.File(downloadDir, "${backup.fileName}_meta.json")
         try {
             val drive = getDriveService()
             if (drive == null) {
@@ -703,23 +747,23 @@ class DriveBackupService(private val context: Context) {
             Log.i(TAG, "Downloading full backup: ${backup.fileName}")
 
             // Download database file
-            val dbFile = java.io.File(downloadDir, "${backup.fileName}_db.sqlite3")
-            val dbOutputStream = java.io.FileOutputStream(dbFile)
-            drive.files().get(backup.databaseFileId)
-                .executeMediaAndDownloadTo(dbOutputStream)
-            dbOutputStream.close()
+            java.io.FileOutputStream(dbFile).use { dbOutputStream ->
+                drive.files().get(backup.databaseFileId)
+                    .executeMediaAndDownloadTo(dbOutputStream)
+            }
             Log.i(TAG, "Downloaded database: ${dbFile.length()} bytes")
 
             // Download metadata file
-            val metaFile = java.io.File(downloadDir, "${backup.fileName}_meta.json")
-            val metaOutputStream = java.io.FileOutputStream(metaFile)
-            drive.files().get(backup.metadataFileId)
-                .executeMediaAndDownloadTo(metaOutputStream)
-            metaOutputStream.close()
+            java.io.FileOutputStream(metaFile).use { metaOutputStream ->
+                drive.files().get(backup.metadataFileId)
+                    .executeMediaAndDownloadTo(metaOutputStream)
+            }
             Log.i(TAG, "Downloaded metadata: ${metaFile.length()} bytes")
 
             Result.success(Pair(dbFile, metaFile))
         } catch (e: Exception) {
+            dbFile.delete()
+            metaFile.delete()
             Log.e(TAG, "Full backup download failed: ${e.message}", e)
             Result.failure(e)
         }
@@ -728,6 +772,7 @@ class DriveBackupService(private val context: Context) {
     companion object {
         private const val TAG = "DriveBackupService"
         private const val BACKUP_FOLDER_NAME = "BSPlan Backups"
+        private const val LEGACY_BACKUP_FOLDER_NAME = "BooxDay Backups"
         private const val FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
         private const val MIME_TYPE_SQLITE = "application/x-sqlite3"
 
@@ -794,23 +839,23 @@ class DriveBackupService(private val context: Context) {
         }
 
         /**
-         * Search for an existing backup folder by name.
+         * Search for an existing backup folder by name (including legacy "BooxDay Backups" for
+         * seamless upgrade). Errors propagate to the caller so network/auth failures are reported
+         * instead of silently treated as "no folder".
          */
         private fun findExistingFolder(drive: Drive): String? {
-            return try {
-                val query = "mimeType='$FOLDER_MIME_TYPE' and name='$BACKUP_FOLDER_NAME' and trashed=false"
-                val result = drive.files().list()
-                    .setQ(query)
-                    .setSpaces("drive")
-                    .setFields("files(id, name)")
-                    .setPageSize(1)
-                    .execute()
+            val query =
+                "mimeType='$FOLDER_MIME_TYPE' and (name='$BACKUP_FOLDER_NAME' or name='$LEGACY_BACKUP_FOLDER_NAME') and trashed=false"
+            val result = drive.files().list()
+                .setQ(query)
+                .setSpaces("drive")
+                .setFields("files(id, name)")
+                .setPageSize(10)
+                .execute()
 
-                result.files?.firstOrNull()?.id
-            } catch (e: Exception) {
-                Log.w(TAG, "Error searching for folder: ${e.message}")
-                null
-            }
+            val files = result.files ?: return null
+            return files.firstOrNull { it.name == BACKUP_FOLDER_NAME }?.id
+                ?: files.firstOrNull()?.id
         }
 
         /**

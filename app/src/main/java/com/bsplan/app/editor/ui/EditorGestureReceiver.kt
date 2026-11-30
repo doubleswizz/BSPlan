@@ -161,6 +161,11 @@ fun EditorGestureReceiver(
                             log.i("Ignoring non-touch input")
                             return@awaitEachGesture
                         }
+                        // PALM REJECTION GUARD: Drop palm-sized or stylus-concurrent touches before gesture tracking
+                        if (DrawCanvas.isCurrentTouchGestureRejectedForPalm()) {
+                            log.d("Ignoring touch rejected by palm rejection")
+                            return@awaitEachGesture
+                        }
                         gestureState.initialTimestamp = System.currentTimeMillis()
                         gestureState.insertPosition(down)
                         // Finger geometry for the two-finger drag (Notable's, handles dropped contacts)
@@ -227,14 +232,16 @@ fun EditorGestureReceiver(
                                     // set selection mode
                                 // ⚠️ STYLUS GUARD (Dec 2025): Skip hold detection if stylus was recently active
                                 // This prevents palm touches during writing from triggering selection mode.
-                                if (gestureState.isHoldingOneFinger() && !DrawCanvas.isStylusRecentlyActive()) {
+                                if (gestureState.isHoldingOneFinger() && !DrawCanvas.isCurrentTouchGestureRejectedForPalm() && !DrawCanvas.isStylusRecentlyActive()) {
                                     val holdPosition = gestureState.getLastPositionIO()
                                     if (holdPosition != null) {
                                         val holdOffset = Offset(holdPosition.x.toFloat(), holdPosition.y.toFloat())
-                                        
+                                        val liveScroll = editorState?.pageView?.scroll ?: Offset.Zero
+                                        val liveZoom = editorState?.pageView?.zoomLevel?.value ?: 1f
+
                                         // 1. Check if holding on an attachment
                                         val attachmentAtPoint = findAttachmentAtScreenPoint(
-                                            holdOffset, pageId, scroll, zoomLevel
+                                            holdOffset, pageId, liveScroll, liveZoom
                                         )
                                         if (attachmentAtPoint != null) {
                                             // Directly select this attachment
@@ -248,7 +255,7 @@ fun EditorGestureReceiver(
 
                                         // 2. Check if holding on an Image (e.g. Table)
                                         val imageAtPoint = findImageAtScreenPoint(
-                                            holdOffset, pageId, scroll, zoomLevel
+                                            holdOffset, pageId, liveScroll, liveZoom
                                         )
                                         if (imageAtPoint != null) {
                                             log.i("Long-press on image: ${imageAtPoint.id}")
@@ -261,7 +268,7 @@ fun EditorGestureReceiver(
 
                                         // 3. Check if holding on a TextAnnotation (text box)
                                         val textAnnotationAtPoint = findTextAnnotationAtScreenPoint(
-                                            holdOffset, pageId, scroll, zoomLevel
+                                            holdOffset, pageId, liveScroll, liveZoom
                                         )
                                         if (textAnnotationAtPoint != null && textBoxState != null) {
                                             log.i("Long-press on text box: ${textAnnotationAtPoint.id}")
@@ -408,14 +415,17 @@ fun EditorGestureReceiver(
                                     )
                                 }
 
+                                val liveScroll = editorState?.pageView?.scroll ?: Offset.Zero
+                                val liveZoom = editorState?.pageView?.zoomLevel?.value ?: 1f
+
                                 // Check attachment tap BEFORE text box tap
                                 if (tapPosition != null) {
                                     val attachmentHandled = handleAttachmentTap(
                                         context = context,
                                         tapPosition = tapPosition,
                                         pageId = pageId,
-                                        scroll = scroll,
-                                        zoomLevel = zoomLevel
+                                        scroll = liveScroll,
+                                        zoomLevel = liveZoom
                                     )
                                     if (attachmentHandled) {
                                         log.i("Tap handled by attachment")
@@ -427,8 +437,8 @@ fun EditorGestureReceiver(
                                     val handled = handleTextBoxTap(
                                         tapPosition = tapPosition,
                                         pageId = pageId,
-                                        scroll = scroll,
-                                        zoomLevel = zoomLevel,
+                                        scroll = liveScroll,
+                                        zoomLevel = liveZoom,
                                         textBoxState = textBoxState,
                                         editorState = editorState
                                     )
@@ -469,7 +479,7 @@ fun EditorGestureReceiver(
                             }
                         } else if (gestureState.isTwoFingers()) {
                             log.v("Two finger tap")
-                            if (gestureState.isTwoFingersTap()) {
+                            if (gestureState.isTwoFingersTap() && !DrawCanvas.isCurrentTouchGestureRejectedForPalm()) {
                                 resolveGesture(
                                     settings = appSettings,
                                     default = AppSettings.defaultTwoFingerTapAction,
@@ -492,8 +502,13 @@ fun EditorGestureReceiver(
 
                         log.v("horizontalDrag $horizontalDrag, verticalDrag $verticalDrag")
 
+                        val bg = editorState?.pageView?.pageFromDb?.background
+                        val isFullPagePlanner = bg == "month_grid" || bg == "day_planner"
 
-                        if (gestureState.gestureMode == GestureMode.Normal) {
+                        if (gestureState.gestureMode == GestureMode.Normal &&
+                            !isFullPagePlanner &&
+                            !DrawCanvas.isCurrentTouchGestureRejectedForPalm()
+                        ) {
                             if (horizontalDrag < -SWIPE_THRESHOLD)
                                 resolveGesture(
                                     settings = appSettings,
@@ -511,8 +526,11 @@ fun EditorGestureReceiver(
                                     controlTower = controlTower
                                 )
                         }
-                        if (!GlobalAppSettings.current.smoothScroll && gestureState.isOneFinger()
-                            && abs(verticalDrag) > SWIPE_THRESHOLD
+                        if (!GlobalAppSettings.current.smoothScroll &&
+                            !isFullPagePlanner &&
+                            !DrawCanvas.isCurrentTouchGestureRejectedForPalm() &&
+                            gestureState.isOneFinger() &&
+                            abs(verticalDrag) > SWIPE_THRESHOLD
                         ) {
                             log.d("Discrete scrolling, verticalDrag: $verticalDrag")
                             controlTower.processScroll(Offset(0f, verticalDrag))
@@ -544,6 +562,8 @@ fun EditorGestureReceiver(
  * screen switch, and the pen at rest (a palm next to the writing hand must not move the page).
  */
 private fun memoDragRefusal(editorState: EditorState?): String? = when {
+    editorState?.pageView?.pageFromDb?.background.let { it == "month_grid" || it == "day_planner" } ->
+        "full-page planner view does not pan"
     DrawCanvas.isCanvasInputBlockedByOverlay() -> "a popup is open"
     FullScreenState.transitioning -> "full screen is switching"
     editorState?.selectionState?.isNonEmpty() == true -> "a selection is on the page"

@@ -4,39 +4,43 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import coil.compose.rememberAsyncImagePainter
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 
 @Composable
 fun PagePreview(modifier: Modifier, pageId: String) {
     val context = LocalContext.current
-    val imgFile = remember(pageId) {
-        File(context.filesDir, "pages/previews/thumbs/$pageId")
-    }
+    var imgBitmap by remember(pageId) { mutableStateOf<Bitmap?>(null) }
 
-    var imgBitmap: Bitmap? = null
-    if (imgFile.exists()) {
-        imgBitmap = remember(pageId) {
-            BitmapFactory.decodeFile(imgFile.absolutePath)
+    LaunchedEffect(pageId) {
+        imgBitmap = withContext(Dispatchers.IO) {
+            val imgFile = File(context.filesDir, "pages/previews/thumbs/$pageId")
+            if (imgFile.exists()) BitmapFactory.decodeFile(imgFile.absolutePath) else null
         }
     }
 
-    /*if(imgBitmap == null) {
-        Text("No preview available yet", modifier.then(
-                Modifier.padding(10.dp)
-            ))
-    }else {*/
-    Image(
-        painter = rememberAsyncImagePainter(model = imgBitmap),
-        contentDescription = "Image",
-        contentScale = ContentScale.FillWidth,
-        modifier = modifier.then(Modifier.background(Color.LightGray))
-    )
-    //}
+    val bmp = imgBitmap
+    if (bmp != null) {
+        Image(
+            bitmap = bmp.asImageBitmap(),
+            contentDescription = "Image",
+            contentScale = ContentScale.FillWidth,
+            modifier = modifier.then(Modifier.background(Color.LightGray))
+        )
+    } else {
+        Box(modifier = modifier.then(Modifier.background(Color.LightGray)))
+    }
 }

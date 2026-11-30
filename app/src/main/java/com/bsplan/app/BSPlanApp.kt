@@ -4,7 +4,11 @@ import android.app.Application
 import android.content.Context
 import android.os.Build
 import android.util.Log
-import com.bsplan.app.ai.TaskAiContextBuilderV1
+import androidx.work.Configuration
+import androidx.work.ListenableWorker
+import androidx.work.WorkerFactory
+import androidx.work.WorkerParameters
+import com.bsplan.app.data.PageDataManager
 import com.bsplan.app.data.datastore.AppSettings
 import com.bsplan.app.data.db.AppDatabase
 import com.bsplan.app.data.db.CalendarEventRepository
@@ -18,7 +22,6 @@ import com.bsplan.app.sync.GoogleAuthManager
 import com.bsplan.app.sync.SyncScheduler
 import com.bsplan.app.ocr.DigitalInkModelManager
 import com.bsplan.app.ocr.HandwritingNormalizerFactory
-import com.bsplan.app.ocr.OcrConfigReconciliationCoordinator
 import com.bsplan.app.ocr.TaskTextExtractor
 import com.bsplan.app.ocr.TaskTextIndexer
 import com.bsplan.app.ocr.TextAnnotationIndexer
@@ -32,7 +35,33 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import org.lsposed.hiddenapibypass.HiddenApiBypass
 
-class BSPlanApp : Application() {
+/**
+ * Remaps WorkManager jobs persisted under the pre-v1.0.80 `com.boox.day.*` namespace
+ * so in-place upgrades never hit ClassNotFoundException on periodic or pending workers.
+ */
+private class LegacyNamespaceWorkerFactory : WorkerFactory() {
+    override fun createWorker(
+        appContext: Context,
+        workerClassName: String,
+        workerParameters: WorkerParameters
+    ): ListenableWorker? {
+        if (!workerClassName.startsWith("com.boox.day.")) return null
+        val mappedName = "com.bsplan.app." + workerClassName.removePrefix("com.boox.day.")
+        Log.i("BSPlanApp", "Remapping legacy WorkManager worker $workerClassName -> $mappedName")
+        return androidx.work.DefaultWorkerFactory.createWorkerWithDefaultFallback(
+            appContext,
+            mappedName,
+            workerParameters
+        )
+    }
+}
+
+class BSPlanApp : Application(), Configuration.Provider {
+
+    override val workManagerConfiguration: Configuration
+        get() = Configuration.Builder()
+            .setWorkerFactory(LegacyNamespaceWorkerFactory())
+            .build()
 
     // Application-scoped coroutine scope for background tasks
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -53,7 +82,7 @@ class BSPlanApp : Application() {
         com.bsplan.app.diagnostics.CrashReporter.install(this)
         com.bsplan.app.ui.calendar.PlannerNavigationState.init(this)
         com.bsplan.app.share.TasksFeedNotifier.start(this, applicationScope)
-        PerfProbe.install(this)  // TEMPORARY: MainScreen JIT measurement
+        PageDataManager.registerComponentCallbacks(this)
         if (!runFatalStartupStep(
                 stage = StartupStage.HIDDEN_API,
                 summary = "Failed to enable Onyx hidden API access."
@@ -74,23 +103,29 @@ class BSPlanApp : Application() {
         runSafeStartupStep("Network status") { com.bsplan.app.api.NetworkStatus.init(this) }
         runSafeStartupStep("Removed features cleanup") { com.bsplan.app.startup.RemovedFeaturesCleanup.run(this) }
         runSafeStartupStep("Tasks pages") { initTaskPagination() }
-        runSafeStartupStep("Task AI context") { TaskAiContextBuilderV1.initialize(this) }
         runSafeStartupStep("Markdown helper") { MarkdownHelper.init(this) }
         runSafeStartupStep("Notification channels") { initNotificationChannels() }
         runSafeStartupStep("Boox notification mode") { initBooxWorkManagerMode() }
         runSafeStartupStep("Notification scheduling") { initNotificationScheduling() }
-        runSafeStartupStep("OCR config") { reconcileOcrConfig() }
         runSafeStartupStep("Calendar migration startup") { runCalendarMigration() }
         runSafeStartupStep("Removed calendar accounts cleanup") { deleteRemovedCalendarAccounts() }
         runSafeStartupStep("Digital Ink startup") { initDigitalInk() }
         runSafeStartupStep("Semantic indexing startup") { initSemanticIndexing() }
         runSafeStartupStep("Pending calendar push") { requestPendingCalendarPush() }
-        // Automatic Drive backup check (does nothing unless Drive backup is on and due)
-        runSafeStartupStep("Drive auto-backup schedule") { com.bsplan.app.sync.DriveAutoBackupWorker.schedule(this) }
+        // Automatic Drive backup check (only scheduled while Drive backup is enabled) + stale backup cleanup
+        runSafeStartupStep("Drive auto-backup schedule") {
+            applicationScope.launch(Dispatchers.IO) {
+                com.bsplan.app.data.cleanupStaleLocalBackups(this@BSPlanApp)
+                val enabled = runCatching { GoogleAuthManager(this@BSPlanApp).isDriveBackupEnabled() }.getOrDefault(false)
+                com.bsplan.app.sync.DriveAutoBackupWorker.syncSchedule(this@BSPlanApp, enabled)
+            }
+        }
         // Calendars in the background on "Sync frequency" while an account is connected (Oct 2026)
         runSafeStartupStep("Background sync schedule") { scheduleBackgroundSync() }
         // Task sync's change watcher, only when the user turned task sync on (tasksync/TaskSync)
         runSafeStartupStep("Task sync") { com.bsplan.app.tasksync.TaskSync.startIfOn(this, applicationScope) }
+        // Event reminders share one queued job; retire any legacy per-event jobs from older versions
+        runSafeStartupStep("Event reminders") { com.bsplan.app.notifications.EventReminderChain.onAppStart(this, applicationScope) }
     }
 
     /**
@@ -300,22 +335,6 @@ class BSPlanApp : Application() {
             block()
         } catch (t: Throwable) {
             Log.e("BSPlanApp", "$name failed during startup", t)
-        }
-    }
-
-    /**
-     * Search indexing settings are local defaults (OcrQuotaConfig.DEFAULT). When they differ from the
-     * ones last applied (an app update changed them, or a tablet still had settings cached from the
-     * old commercial server), the indexing queue is reconciled once, off the main thread.
-     */
-    private fun reconcileOcrConfig() {
-        applicationScope.launch(Dispatchers.IO) {
-            try {
-                OcrConfigReconciliationCoordinator(this@BSPlanApp)
-                    .reconcileIfNeeded("app startup local OCR defaults")
-            } catch (e: Exception) {
-                Log.e("BSPlanApp", "OCR config reconcile error: ${e.message}")
-            }
         }
     }
 

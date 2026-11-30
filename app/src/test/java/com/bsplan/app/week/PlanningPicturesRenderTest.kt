@@ -40,10 +40,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.bsplan.app.proposals.ProposalCardUi
-import com.bsplan.app.proposals.ProposalNothingCard
-import com.bsplan.app.proposals.ProposalReadingCard
-import com.bsplan.app.proposals.ProposalReviewCard
 import com.bsplan.app.ui.theme.EInkTheme
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -257,26 +253,6 @@ class PlanningPicturesRenderTest {
         for (d in devices) {
             render("sheet-${d.name}", d, dimmed = true) { WeekDaySheetCard("Tuesday, Nov 3", daySheetRows, 1, 2) }
             render("overdue-${d.name}", d, dimmed = true) { WeekDaySheetCard("Overdue", overdueRows, 1, 1, showDayButtons = false) }
-        }
-    }
-
-    @Test
-    fun writeItScheduleIt() {
-        val event = ProposalCardUi("Event", "Lunch with Sam", "Tue, Nov 10 · 1:00 – 2:00 PM", "Work (Google)", "Overlaps Team sync")
-        val task = ProposalCardUi("Task", "Pay the car insurance", "Fri, Nov 13 · reminder 9:00 AM")
-        val checkDate = ProposalCardUi("Event", "Dentist", "Thu, Nov 12 · 3:00 – 4:00 PM", "Personal (iCloud)", check = "Check the date: you wrote Wednesday")
-        for (d in devices) {
-            val perPage = if (d.name == "go6") 2 else if (d.name == "go7") 3 else 4
-            val all = listOf(event, task, checkDate, ProposalCardUi("Event", "Team dinner", "Fri, Nov 13 · 7:00 – 8:00 PM", "Work (Google)", ticked = false))
-            val shown = all.take(perPage)
-            val w = Modifier.width(d.sheet.dp)
-            render("write-${d.name}-one", d, dimmed = true) { ProposalReviewCard("Lunch with Sam Tue 1pm", listOf(event), 1, 1, "Add Event", w) }
-            render("write-${d.name}-many", d, dimmed = true) {
-                ProposalReviewCard("Lunch with Sam Tue 1pm, pay car insurance Friday, dentist Wed 3", shown, 1, if (shown.size < all.size) 2 else 1, "Add 3", w, showMoreDetails = false)
-            }
-            render("write-${d.name}-reading", d, dimmed = true) { ProposalReadingCard(w) }
-            render("write-${d.name}-nodate", d, dimmed = true) { ProposalNothingCard("No date or time found.", w) }
-            render("write-${d.name}-offline", d, dimmed = true) { ProposalNothingCard("BSPlan needs a connection to read this. Your notes are safe.", w) }
         }
     }
 

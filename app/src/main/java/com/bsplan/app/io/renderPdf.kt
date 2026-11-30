@@ -6,24 +6,13 @@ import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import androidx.annotation.WorkerThread
 import androidx.core.graphics.createBitmap
-import com.artifex.mupdf.fitz.Document
-import com.artifex.mupdf.fitz.Matrix
-import com.artifex.mupdf.fitz.android.AndroidDrawDevice
 import com.bsplan.app.TAG
-import com.bsplan.app.ui.SnackState
 import android.util.Log
 import java.io.File
 import kotlin.math.roundToInt
 
 /* -----------------------------------------------------------------------
- *  PDF single-page rendering helpers (Android PdfRenderer + MuPDF).
- *
- *  Notes:
- *   - targetWidthPx is the logical target width; we internally oversample.
- *   - clipOut (if provided) is expressed in the OUTPUT pixel space of the fully
- *     scaled page (i.e. after applying targetWidth + oversample).
- *   - MuPDF path tries partial rendering by translating matrix; if that fails,
- *     it falls back to full render + crop.
+ *  PDF single-page rendering helpers (Android built-in PdfRenderer).
  * ---------------------------------------------------------------------- */
 
 /* ---------------------- Android native (alpha) ----------------------- */
@@ -84,13 +73,18 @@ fun renderPdfPageAndroid(
             val fullOutH = (pageH * scale).roundToInt().coerceAtLeast(1)
 
             var bitmap = createBitmap(fullOutW, fullOutH)
-            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            try {
+                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
 
-            val sanitized = sanitizeClip(clipOut, fullOutW, fullOutH)
-            if (sanitized != null && (sanitized.width() != fullOutW || sanitized.height() != fullOutH)) {
-                bitmap = bitmap.cropTo(sanitized) ?: return bitmap
+                val sanitized = sanitizeClip(clipOut, fullOutW, fullOutH)
+                if (sanitized != null && (sanitized.width() != fullOutW || sanitized.height() != fullOutH)) {
+                    bitmap = bitmap.cropTo(sanitized) ?: return bitmap
+                }
+                return bitmap
+            } catch (t: Throwable) {
+                if (!bitmap.isRecycled) bitmap.recycle()
+                throw t
             }
-            return bitmap
         }
     } catch (oom: OutOfMemoryError) {
         Log.e(TAG, "AndroidPdf: OOM rendering page $pageIndex: ${oom.message}")
@@ -102,8 +96,8 @@ fun renderPdfPageAndroid(
     }
     return null
 }
-/* ---------------------------- MuPDF Path ----------------------------- */
 
+/** Legacy alias: delegates directly to Android's built-in [renderPdfPageAndroid] (MuPDF removed). */
 @WorkerThread
 fun renderPdfPageMuPdf(
     path: String,
@@ -111,103 +105,7 @@ fun renderPdfPageMuPdf(
     targetWidthPx: Int,
     resolutionModifier: Float = 1.2f,
     clipOut: Rect? = null
-): Bitmap? {
-    val file = File(path)
-    if (!file.exists()) {
-        SnackState.logAndShowError("MuPdf", "MuPdf: File not found: $path")
-        return null
-    }
-    if (targetWidthPx <= 0) {
-        SnackState.logAndShowError("MuPdf", "MuPdf: invalid targetWidthPx=$targetWidthPx")
-        return null
-    }
-
-    val safeResolution = resolutionModifier.coerceIn(0.5f, 3f)
-    var doc: Document? = null
-    try {
-        doc = Document.openDocument(file.absolutePath)
-        val pageCount = doc.countPages()
-        if (pageIndex !in 0 until pageCount) {
-            SnackState.logAndShowError(
-                "MuPdf",
-                "MuPdf: invalid pageIndex=${pageIndex + 1} (count=$pageCount)",
-                Log::w
-            )
-            return null
-        }
-
-        val page = doc.loadPage(pageIndex)
-        try {
-            val bounds = page.bounds
-
-            val pageWpt = (bounds.x1 - bounds.x0)
-            val pageHpt = (bounds.y1 - bounds.y0)
-            if (pageWpt <= 0f || pageHpt <= 0f) {
-                Log.e(TAG, "MuPdf: invalid page bounds: $bounds")
-                return null
-            }
-
-            val scale = (targetWidthPx.toFloat() / pageWpt) * safeResolution
-            val fullOutW = (pageWpt * scale).roundToInt().coerceAtLeast(1)
-            val fullOutH = (pageHpt * scale).roundToInt().coerceAtLeast(1)
-
-            val sanitizedClip = sanitizeClip(clipOut, fullOutW, fullOutH)
-
-            var bitmap: Bitmap
-
-            // Attempt partial render if clip is valid and smaller than full
-            if (sanitizedClip != null && (sanitizedClip.width() != fullOutW || sanitizedClip.height() != fullOutH)) {
-                try {
-                    val outW = sanitizedClip.width()
-                    val outH = sanitizedClip.height()
-                    bitmap = createBitmap(outW, outH)
-
-                    // Translate matrix so that the clip region is positioned at (0,0)
-                    val txPdf = sanitizedClip.left / scale
-                    val tyPdf = sanitizedClip.top / scale
-                    val matrix = Matrix(scale, scale).apply {
-                        // Negative translation to shift desired region into origin
-                        translate(-txPdf, -tyPdf)
-                    }
-
-                    AndroidDrawDevice(bitmap).useSafely { dev ->
-                        page.run(dev, matrix, null)
-                    }
-                    return bitmap
-                } catch (t: Throwable) {
-                    Log.w(
-                        TAG,
-                        "MuPdf: partial render optimization failed (${t.message}), falling back."
-                    )
-                    // fall through to full render path
-                }
-            }
-
-            // Full render path
-            bitmap = createBitmap(fullOutW, fullOutH)
-            AndroidDrawDevice(bitmap).useSafely { dev ->
-                val matrix = Matrix(scale, scale)
-                page.run(dev, matrix, null)
-            }
-
-            if (sanitizedClip != null) {
-                bitmap = bitmap.cropTo(sanitizedClip) ?: return bitmap
-            }
-            return bitmap
-        } finally {
-            page.destroy()
-        }
-    } catch (oom: OutOfMemoryError) {
-        Log.e(TAG, "MuPdf: OOM rendering page $pageIndex: ${oom.message}")
-    } catch (e: NoClassDefFoundError) {
-        Log.e(TAG, "MuPdf: Fitz classes not found (missing dependency).", e)
-    } catch (e: Exception) {
-        Log.e(TAG, "MuPdf: Error rendering page $pageIndex: ${e.message}", e)
-    } finally {
-        doc?.destroy()
-    }
-    return null
-}
+): Bitmap? = renderPdfPageAndroid(File(path), pageIndex, targetWidthPx, resolutionModifier, clipOut)
 
 /* ============================ Helpers ============================= */
 

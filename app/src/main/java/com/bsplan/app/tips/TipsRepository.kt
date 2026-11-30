@@ -279,7 +279,7 @@ object TipsRepository {
         ),
         Tip(
             id = "events_sync",
-            message = "Add your Google, Outlook or CalDAV account in Settings → Calendar Accounts to see its events here.",
+            message = "Add your Google account in Settings → Calendar Accounts to see its events here.",
             contexts = setOf(TipContext.EVENTS)
         ),
         Tip(
@@ -296,52 +296,6 @@ object TipsRepository {
             id = "events_reminders",
             message = "Set how early event reminders come in Settings → Preferences → Event Reminders.",
             contexts = setOf(TipContext.EVENTS)
-        ),
-    )
-
-    // ═══════════════════════════════════════════════════════════════
-    // BOOX NOTES AND SMART LINK
-    // ═══════════════════════════════════════════════════════════════
-    private val booxNotesTips = listOf(
-        Tip(
-            id = "boox_notes_day_header",
-            message = "Tap the B in the day header to see that day's Boox Notes.",
-            contexts = setOf(TipContext.EVENTS)
-        ),
-        Tip(
-            id = "boox_notes_badge",
-            message = "A B on an event means linked Boox Notes; a number shows how many.",
-            contexts = setOf(TipContext.EVENTS)
-        ),
-        Tip(
-            id = "boox_notes_suggestions",
-            message = "Review Suggestions in Boox Notes shows the events your notes likely belong to, one note at a time.",
-            contexts = setOf(TipContext.EVENTS)
-        ),
-        Tip(
-            id = "boox_notes_unlinked",
-            message = "Tap Not Linked in Boox Notes → All notes to find notes without an event.",
-            contexts = setOf(TipContext.EVENTS)
-        ),
-        Tip(
-            id = "boox_notes_date_title",
-            message = "Put a date in a Boox note's title to set its day.",
-            contexts = setOf(TipContext.EVENTS)
-        ),
-        Tip(
-            id = "boox_notes_titles",
-            message = "Names and topics in a note's title help match it to the right event.",
-            contexts = setOf(TipContext.MEMOS)
-        ),
-        Tip(
-            id = "boox_notes_indexing",
-            message = "Settings → Handwriting Search makes your handwritten memos and notebooks searchable.",
-            contexts = setOf(TipContext.MEMOS, TipContext.EVENTS)
-        ),
-        Tip(
-            id = "boox_notes_action_items",
-            message = "In an event's Meeting notes, Action items lists the to-dos from that day's memos.",
-            contexts = setOf(TipContext.MEMOS)
         ),
     )
 

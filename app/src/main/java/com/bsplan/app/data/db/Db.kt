@@ -320,12 +320,32 @@ abstract class AppDatabase : RoomDatabase() {
                     //
                     // Every build must fail safely if a migration path is missing — data is
                     // never silently wiped (see the note at the fallback below).
+                    val appContext = context.applicationContext
+                    val legacyPathRewriteCallback = object : Callback() {
+                        override fun onOpen(db: SupportSQLiteDatabase) {
+                            super.onOpen(db)
+                            val prefs = appContext.getSharedPreferences("bsplan_db_migrations", Context.MODE_PRIVATE)
+                            if (prefs.getBoolean("booxdaydb_paths_rewritten_v1", false)) return
+                            try {
+                                db.execSQL("UPDATE Image SET uri = REPLACE(uri, '/booxdaydb/', '/bsplandb/') WHERE uri LIKE '%/booxdaydb/%'")
+                                db.execSQL("UPDATE Page SET background = REPLACE(background, '/booxdaydb/', '/bsplandb/') WHERE background LIKE '%/booxdaydb/%'")
+                                db.execSQL("UPDATE Notebook SET defaultBackground = REPLACE(defaultBackground, '/booxdaydb/', '/bsplandb/') WHERE defaultBackground LIKE '%/booxdaydb/%'")
+                                db.execSQL("UPDATE Attachment SET filePath = REPLACE(filePath, '/booxdaydb/', '/bsplandb/') WHERE filePath LIKE '%/booxdaydb/%'")
+                                prefs.edit().putBoolean("booxdaydb_paths_rewritten_v1", true).apply()
+                                Log.i(DB_TAG, "Rewrote legacy /booxdaydb/ paths to /bsplandb/")
+                            } catch (e: Exception) {
+                                Log.w(DB_TAG, "Legacy path rewrite skipped: ${e.message}")
+                            }
+                        }
+                    }
+
                     val builder =
-                        Room.databaseBuilder(context, AppDatabase::class.java, dbFile.absolutePath)
+                        Room.databaseBuilder(appContext, AppDatabase::class.java, dbFile.absolutePath)
                             .allowMainThreadQueries()
                             .addCallback(FTS4_CALLBACK)
                             .addCallback(TaskSyncSchema.CALLBACK)
                             .addCallback(BooxNoteLinkSchema.CALLBACK)
+                            .addCallback(legacyPathRewriteCallback)
                             .addMigrations(
                                 MIGRATION_8_9,
                                 MIGRATION_9_10,
@@ -423,7 +443,10 @@ abstract class AppDatabase : RoomDatabase() {
             synchronized(this) {
                 INSTANCE?.close()
                 INSTANCE = null
-                Log.d(DB_TAG, "Database closed and instance cleared")
+                LocalEventRepository.clearSharedCache()
+                CalendarEventRepository.clearSharedCache()
+                DayPageRepository.clearSharedCache()
+                Log.d(DB_TAG, "Database closed and instance/caches cleared")
             }
         }
     }

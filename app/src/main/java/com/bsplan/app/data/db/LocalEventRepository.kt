@@ -2,10 +2,11 @@ package com.bsplan.app.data.db
 
 import android.content.Context
 import android.util.Log
-import com.bsplan.app.booxnotes.SmartLinkRefreshCoordinator
+import com.bsplan.app.data.datastore.AppSettings
 import com.bsplan.app.data.datastore.GlobalAppSettings
 import com.bsplan.app.notifications.EventNotificationScheduler
-import com.bsplan.app.ocr.OcrQuotaManager
+import com.bsplan.app.notifications.EventReminderChain
+import com.bsplan.app.today.ShownEvents
 import com.bsplan.app.ocr.model.OcrSource
 import com.bsplan.app.ocr.semantic.SemanticGeniusService
 import kotlinx.coroutines.CoroutineScope
@@ -34,27 +35,26 @@ class LocalEventRepository(context: Context) {
 
     // Lazy-initialized semantic service for event indexing (Phase 2b)
     private val semanticGeniusService by lazy { SemanticGeniusService(appContext) }
-    private val quotaManager by lazy { OcrQuotaManager(appContext) }
-    private val booxNoteRepository by lazy { BooxNoteRepository(appContext) }
-    private val smartLinkRefreshCoordinator by lazy { SmartLinkRefreshCoordinator(appContext) }
 
     // Lazy-initialized notification scheduler for event reminders
     private val eventNotificationScheduler by lazy { EventNotificationScheduler(appContext) }
 
     companion object {
         private const val TAG = "LocalEventRepo"
-    }
 
-    // PERFORMANCE: LRU cache for events by date (saves DB queries on day switching)
-    // Same pattern as CalendarEventRepository and TaskRepository
-    // Thread-safe: Wrapped with synchronizedMap for concurrent access from main/background threads
-    private val eventsCache = Collections.synchronizedMap(
-        object : LinkedHashMap<String, List<LocalEvent>>(32, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<LocalEvent>>): Boolean {
-                return size > 60  // Cache ~2 months of events
+        // Shared process-wide LRU cache across repository instances (120 days)
+        private val eventsCache = Collections.synchronizedMap(
+            object : LinkedHashMap<String, List<LocalEvent>>(64, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<LocalEvent>>): Boolean {
+                    return size > 120
+                }
             }
+        )
+
+        fun clearSharedCache() {
+            eventsCache.clear()
         }
-    )
+    }
 
     // ========== Cache Management ==========
 
@@ -80,50 +80,41 @@ class LocalEventRepository(context: Context) {
         dayIds.forEach(::invalidateCache)
     }
 
-    private suspend fun rebindSmartLinkIdsForEventTransition(
-        existingEvent: LocalEvent?,
-        updatedEvent: LocalEvent
-    ) {
-        if (existingEvent == null) return
+    private fun LocalEvent.coveredDayIdsLocal(): Set<String> =
+        expandCoveredDayIds(dayId, endDayId.ifBlank { dayId }).toSet()
 
-        val newPrimaryEventId = updatedEvent.toCalendarEvent().id.trim()
-        if (newPrimaryEventId.isEmpty()) return
-
-        val replacements = existingEvent.linkedEventIdsForSmartLinks()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() && it != newPrimaryEventId }
-            .associateWith { newPrimaryEventId }
-
-        if (replacements.isNotEmpty()) {
-            booxNoteRepository.rebindEventIds(replacements)
-        }
-    }
-
-    private suspend fun refreshSmartLinksForEvents(events: Collection<LocalEvent>, reason: String) {
-        val affectedDates = collectLocalCoveredDayIds(events)
-        if (affectedDates.isEmpty()) return
-        smartLinkRefreshCoordinator.refreshDates(affectedDates, reason)
+    private fun collectLocalEventDays(events: Collection<LocalEvent>): Set<String> = buildSet {
+        for (ev in events) addAll(ev.coveredDayIdsLocal())
     }
 
     /**
-     * Pre-warm the events cache for all dates with events in a month.
-     * Called when month changes to speed up EventsGrid loading.
-     * @param yearMonth Format: "yyyy-MM" (e.g., "2025-12")
-     * @return Set of dates with events (for calendar badges)
+     * Pre-warm the events cache for all dates with events in a month using a single range query.
      */
     suspend fun preWarmCacheForMonth(yearMonth: String): Set<String> {
         val start = System.currentTimeMillis()
+        val (firstDay, lastDay) = monthDayRange(yearMonth)
         val datesWithEvents = getDatesWithEventsForMonth(yearMonth)
+        if (datesWithEvents.isEmpty()) return emptySet()
+        val monthEvents = dao.getEventsForRange(firstDay, lastDay)
+        val byDay = HashMap<String, MutableList<LocalEvent>>()
+        for (ev in monthEvents) {
+            val s = maxOf(ev.dayId, firstDay)
+            val e = minOf(ev.endDayId.ifBlank { ev.dayId }, lastDay)
+            if (s <= e) {
+                for (d in expandCoveredDayIds(s, e)) {
+                    byDay.getOrPut(d) { mutableListOf() }.add(ev)
+                }
+            }
+        }
         var cachedCount = 0
-        datesWithEvents.forEach { date ->
+        for (date in datesWithEvents) {
             if (!eventsCache.containsKey(date)) {
-                val events = dao.getEventsForDay(date)
-                eventsCache[date] = events
+                eventsCache[date] = byDay[date]?.sortedBy { it.startTime } ?: emptyList()
                 cachedCount++
             }
         }
         Log.i(TAG, "PERF: preWarmCacheForMonth $yearMonth - cached $cachedCount dates (${System.currentTimeMillis() - start}ms)")
-        return datesWithEvents.toSet()
+        return datesWithEvents
     }
 
     /**
@@ -150,24 +141,18 @@ class LocalEventRepository(context: Context) {
         }
 
         dao.insert(eventToInsert)
-        invalidateCache(eventToInsert.dayId)
+        invalidateCacheForDays(eventToInsert.coveredDayIdsLocal())
 
         // Index for semantic search (Phase 2b - SemanticGenius)
-        if (quotaManager.isSemanticExtractionEnabled) {
-            try {
-                semanticGeniusService.indexEvent(eventToInsert)
-                Log.d(TAG, "SEMANTIC: Indexed event ${eventToInsert.id}")
-            } catch (e: Exception) {
-                // Non-fatal: semantic indexing failure shouldn't block event creation
-                Log.w(TAG, "SEMANTIC: Failed to index event ${eventToInsert.id}: ${e.message}")
-            }
-        } else {
-            Log.d(TAG, "SEMANTIC: Skipping event indexing for ${eventToInsert.id} because semantic extraction is disabled (${quotaManager.describeAppliedConfig()})")
+        try {
+            semanticGeniusService.indexEvent(eventToInsert)
+            Log.d(TAG, "SEMANTIC: Indexed event ${eventToInsert.id}")
+        } catch (e: Exception) {
+            Log.w(TAG, "SEMANTIC: Failed to index event ${eventToInsert.id}: ${e.message}")
         }
 
         // Schedule notification if enabled
         scheduleEventNotificationIfEnabled(eventToInsert)
-        refreshSmartLinksForEvents(listOf(eventToInsert), "local event created")
 
         Log.d(TAG, "CREATE: Event ${eventToInsert.id} created for ${eventToInsert.dayId}, sync=${eventToInsert.syncEnabled}")
         return eventToInsert
@@ -317,35 +302,24 @@ class LocalEventRepository(context: Context) {
         )
 
         dao.update(updatedEvent)
-        rebindSmartLinkIdsForEventTransition(existingEvent, updatedEvent)
         val affectedDates = buildSet {
-            existingEvent?.let { addAll(it.coveredDayIds()) }
-            addAll(updatedEvent.coveredDayIds())
+            existingEvent?.let { addAll(it.coveredDayIdsLocal()) }
+            addAll(updatedEvent.coveredDayIdsLocal())
         }
         invalidateCacheForDays(affectedDates)
 
         // Re-index for semantic search (Phase 2b - SemanticGenius)
         try {
             semanticGeniusService.invalidateEventProfile(updatedEvent.id)
-            if (quotaManager.isSemanticExtractionEnabled) {
-                semanticGeniusService.indexEvent(updatedEvent)
-                Log.d(TAG, "SEMANTIC: Re-indexed event ${updatedEvent.id}")
-            } else {
-                semanticGeniusService.deleteEventProfile(OcrSource.LOCAL_EVENT, updatedEvent.id)
-                Log.d(TAG, "SEMANTIC: Cleared profile for ${updatedEvent.id} because semantic extraction is disabled (${quotaManager.describeAppliedConfig()})")
-            }
+            semanticGeniusService.indexEvent(updatedEvent)
+            Log.d(TAG, "SEMANTIC: Re-indexed event ${updatedEvent.id}")
         } catch (e: Exception) {
-            // Non-fatal: semantic indexing failure shouldn't block event update
             Log.w(TAG, "SEMANTIC: Failed to refresh event semantics for ${updatedEvent.id}: ${e.message}")
         }
 
         // Reschedule notification (cancel old, schedule new if still valid)
         cancelEventNotification(event.id)
         scheduleEventNotificationIfEnabled(updatedEvent)
-        refreshSmartLinksForEvents(
-            events = listOfNotNull(existingEvent, updatedEvent),
-            reason = "local event updated"
-        )
 
         Log.d(TAG, "UPDATE: Event ${event.id} updated, syncStatus=${newSyncStatus}")
         return updatedEvent
@@ -382,7 +356,6 @@ class LocalEventRepository(context: Context) {
         } else {
             // Local-only, delete immediately
             dao.delete(event)
-            booxNoteRepository.handleDeletedEvents(event.linkedEventIdsForSmartLinks())
 
             // Delete semantic profile (Phase 2b - SemanticGenius)
             try {
@@ -398,8 +371,7 @@ class LocalEventRepository(context: Context) {
         // Cancel notification
         cancelEventNotification(event.id)
 
-        invalidateCacheForDays(event.coveredDayIds())
-        refreshSmartLinksForEvents(listOf(event), "local event deleted")
+        invalidateCacheForDays(event.coveredDayIdsLocal())
     }
 
     /**
@@ -409,8 +381,7 @@ class LocalEventRepository(context: Context) {
     suspend fun permanentlyDelete(id: String) {
         val event = dao.getById(id)
         dao.deleteById(id)
-        event?.let { invalidateCacheForDays(it.coveredDayIds()) }
-        event?.let { booxNoteRepository.handleDeletedEvents(it.linkedEventIdsForSmartLinks()) }
+        event?.let { invalidateCacheForDays(it.coveredDayIdsLocal()) }
 
         // Cancel notification
         cancelEventNotification(id)
@@ -422,8 +393,6 @@ class LocalEventRepository(context: Context) {
         } catch (e: Exception) {
             Log.w(TAG, "SEMANTIC: Failed to delete profile for event $id: ${e.message}")
         }
-
-        event?.let { refreshSmartLinksForEvents(listOf(it), "local event permanently deleted") }
 
         Log.d(TAG, "PERMANENT_DELETE: Event $id removed from database")
     }
@@ -456,16 +425,7 @@ class LocalEventRepository(context: Context) {
     suspend fun markAsSynced(localEventId: String, googleEventId: String, etag: String?) {
         val event = dao.getById(localEventId)
         dao.markAsSynced(localEventId, googleEventId, etag)
-        event?.let {
-            val replacements = it.linkedEventIdsForSmartLinks()
-                .map { eventId -> eventId.trim() }
-                .filter { eventId -> eventId.isNotEmpty() && eventId != googleEventId }
-                .associateWith { googleEventId }
-            if (replacements.isNotEmpty()) {
-                booxNoteRepository.rebindEventIds(replacements)
-            }
-        }
-        event?.let { invalidateCache(it.dayId) }
+        event?.let { invalidateCacheForDays(it.coveredDayIdsLocal()) }
         Log.d(TAG, "SYNCED: Event $localEventId synced as $googleEventId")
     }
 
@@ -479,11 +439,7 @@ class LocalEventRepository(context: Context) {
             return
         }
         dao.purgePendingDeletes()
-        booxNoteRepository.handleDeletedEvents(
-            deletedEvents.flatMap { it.linkedEventIdsForSmartLinks() }.toSet()
-        )
-        invalidateCacheForDays(collectLocalCoveredDayIds(deletedEvents))
-        refreshSmartLinksForEvents(deletedEvents, "pending local event deletes purged")
+        invalidateCacheForDays(collectLocalEventDays(deletedEvents))
         Log.d(TAG, "PURGE: Removed all PENDING_DELETE events")
     }
 
@@ -493,31 +449,7 @@ class LocalEventRepository(context: Context) {
      * Convert all synced events to local-only (user chose to keep data on sign-out).
      */
     suspend fun convertAllToLocalOnly() {
-        val syncedEvents = dao.getAllSyncedEvents()
         dao.convertAllToLocalOnly()
-        val replacements = linkedMapOf<String, String>()
-        syncedEvents.forEach { event ->
-            val convertedEvent = event.copy(
-                syncEnabled = false,
-                syncStatus = SyncStatus.LOCAL_ONLY,
-                googleEventId = null,
-                googleCalendarId = null,
-                googleCalendarName = null,
-                lastSyncedAt = null
-            )
-            val newPrimaryEventId = convertedEvent.toCalendarEvent().id.trim()
-            if (newPrimaryEventId.isEmpty()) return@forEach
-
-            event.linkedEventIdsForSmartLinks()
-                .map { it.trim() }
-                .filter { it.isNotEmpty() && it != newPrimaryEventId }
-                .forEach { oldEventId ->
-                    replacements[oldEventId] = newPrimaryEventId
-                }
-        }
-        if (replacements.isNotEmpty()) {
-            booxNoteRepository.rebindEventIds(replacements)
-        }
         invalidateCache()
         Log.i(TAG, "SIGNOUT: Converted all synced events to local-only")
     }
@@ -527,13 +459,8 @@ class LocalEventRepository(context: Context) {
      */
     suspend fun deleteAllSyncedEvents() {
         val deletedEvents = dao.getAllSyncedEvents()
-        val deletedEventIds = deletedEvents
-            .flatMap { it.linkedEventIdsForSmartLinks() }
-            .toSet()
         dao.deleteAllSyncedEvents()
-        booxNoteRepository.handleDeletedEvents(deletedEventIds)
-        invalidateCacheForDays(collectLocalCoveredDayIds(deletedEvents))
-        refreshSmartLinksForEvents(deletedEvents, "all synced local events deleted")
+        invalidateCacheForDays(collectLocalEventDays(deletedEvents))
         Log.i(TAG, "SIGNOUT: Deleted all synced events")
     }
 
@@ -542,13 +469,8 @@ class LocalEventRepository(context: Context) {
      */
     suspend fun deleteEventsByGoogleCalendar(calendarId: String) {
         val deletedEvents = dao.getEventsByGoogleCalendar(calendarId)
-        val deletedEventIds = deletedEvents
-            .flatMap { it.linkedEventIdsForSmartLinks() }
-            .toSet()
         dao.deleteEventsByGoogleCalendar(calendarId)
-        booxNoteRepository.handleDeletedEvents(deletedEventIds)
-        invalidateCacheForDays(collectLocalCoveredDayIds(deletedEvents))
-        refreshSmartLinksForEvents(deletedEvents, "synced local calendar removed")
+        invalidateCacheForDays(collectLocalEventDays(deletedEvents))
         Log.d(TAG, "DELETE_CALENDAR: Removed all events from calendar $calendarId")
     }
 
@@ -648,28 +570,26 @@ class LocalEventRepository(context: Context) {
                 updatedAt = now
             )
         } else {
-            // Disabling sync
-            if (event.googleEventId != null) {
-                // Already synced: mark for deletion from Google, keep locally
-                event.copy(
-                    syncEnabled = false,
-                    syncStatus = SyncStatus.PENDING_DELETE,
-                    updatedAt = now
-                )
-            } else {
-                // Never synced: just update flag
-                event.copy(
-                    syncEnabled = false,
-                    syncStatus = SyncStatus.LOCAL_ONLY,
-                    googleCalendarId = null,
-                    googleCalendarName = null,
-                    updatedAt = now
-                )
-            }
+            // Disabling sync: keep the event visible locally and detach it from cloud sync
+            // (setting PENDING_DELETE would immediately hide and purge the local event).
+            event.copy(
+                syncEnabled = false,
+                syncStatus = SyncStatus.LOCAL_ONLY,
+                providerId = "LOCAL",
+                accountId = null,
+                accountEmail = null,
+                providerEventId = null,
+                providerCalendarId = null,
+                providerCalendarName = null,
+                googleEventId = null,
+                googleCalendarId = null,
+                googleCalendarName = null,
+                updatedAt = now
+            )
         }
 
         dao.update(updatedEvent)
-        invalidateCache(event.dayId)
+        invalidateCacheForDays(updatedEvent.coveredDayIdsLocal())
         Log.d(TAG, "TOGGLE_SYNC: Event ${event.id} sync=${syncEnabled}, status=${updatedEvent.syncStatus}")
         return updatedEvent
     }
@@ -708,32 +628,43 @@ class LocalEventRepository(context: Context) {
 
     /**
      * Schedule notifications for all upcoming events.
-     * Called when event notifications are enabled in settings.
-     * Schedules events within the next 30 days from BOTH tables:
-     * - LocalEvent (standalone/local events)
-     * - CalendarEvent (synced Google/Outlook events)
+     * Called when event notifications are enabled or default reminder lead time changes.
+     * Deduplicates hybrid events via [ShownEvents] so synced events with tablet copies fire once.
      */
-    suspend fun scheduleNotificationsForUpcomingEvents() {
-        val settings = GlobalAppSettings.current
+    suspend fun scheduleNotificationsForUpcomingEvents(settingsOverride: AppSettings? = null) {
+        val settings = settingsOverride ?: GlobalAppSettings.current
         if (!settings.eventNotificationsEnabled) {
             Log.d(TAG, "NOTIF: Event notifications disabled, not scheduling upcoming events")
             return
         }
 
         val now = System.currentTimeMillis()
-        val thirtyDaysFromNow = now + (30 * 24 * 60 * 60 * 1000L)
+        val thirtyDaysFromNow = now + (30L * 24 * 60 * 60 * 1000L)
         Log.d(TAG, "NOTIF: Querying events between $now and $thirtyDaysFromNow")
 
-        // Query BOTH tables for upcoming events (Hybrid mode support)
+        // Query BOTH tables for upcoming events (Hybrid mode support) and deduplicate tablet copies
         val localEvents = dao.getUpcomingEventsBetween(now, thirtyDaysFromNow)
         val calendarEvents = calendarEventDao.getUpcomingEventsBetween(now, thirtyDaysFromNow)
+        val tabletOnlyEvents = ShownEvents.tabletOnly(calendarEvents, localEvents)
+        val tabletOnlyIds = tabletOnlyEvents.mapTo(HashSet()) { it.id }
 
-        Log.d(TAG, "NOTIF: Found ${localEvents.size} local events, ${calendarEvents.size} calendar events")
+        Log.d(TAG, "NOTIF: Found ${tabletOnlyEvents.size} tablet-only (${localEvents.size} total local), ${calendarEvents.size} calendar events")
+
+        if (eventNotificationScheduler.usesQueuedJob()) {
+            EventReminderChain.resetWake(appContext)
+        }
+
+        // Cancel any stale alarms for duplicated local copies
+        localEvents.forEach { event ->
+            if (event.id !in tabletOnlyIds) {
+                cancelEventNotification(event.id)
+            }
+        }
 
         var scheduledCount = 0
 
-        // Schedule LocalEvent notifications
-        localEvents.forEach { event ->
+        // Schedule tablet-only LocalEvent notifications
+        tabletOnlyEvents.forEach { event ->
             cancelEventNotification(event.id)
             val result = eventNotificationScheduler.scheduleEventAlarm(
                 event = event,
@@ -745,7 +676,7 @@ class LocalEventRepository(context: Context) {
             }
         }
 
-        // Schedule CalendarEvent notifications (synced Google/Outlook)
+        // Schedule CalendarEvent notifications (synced Google Calendar)
         calendarEvents.forEach { event ->
             cancelEventNotification(event.id)
             val result = eventNotificationScheduler.scheduleCalendarEventAlarm(
@@ -758,6 +689,27 @@ class LocalEventRepository(context: Context) {
             }
         }
 
-        Log.i(TAG, "NOTIF: Scheduled $scheduledCount event notifications (${localEvents.size} local + ${calendarEvents.size} synced)")
+        Log.i(TAG, "NOTIF: Scheduled $scheduledCount event notifications (${tabletOnlyEvents.size} tablet-only + ${calendarEvents.size} synced)")
+    }
+
+    /**
+     * Cancel scheduled reminders for upcoming events and stop the queued reminder chain.
+     */
+    suspend fun cancelNotificationsForUpcomingEvents() {
+        EventReminderChain.stop(appContext)
+        val now = System.currentTimeMillis()
+        val thirtyDaysFromNow = now + (30L * 24 * 60 * 60 * 1000L)
+        dao.getUpcomingEventsBetween(now, thirtyDaysFromNow).forEach { cancelEventNotification(it.id) }
+        calendarEventDao.getUpcomingEventsBetween(now, thirtyDaysFromNow).forEach { cancelEventNotification(it.id) }
+        Log.i(TAG, "NOTIF: Cancelled upcoming event notifications")
+    }
+
+    /** Apply an updated event-notification preference (toggle or default lead time). */
+    suspend fun applyEventNotificationsSetting(settings: AppSettings) {
+        if (settings.eventNotificationsEnabled) {
+            scheduleNotificationsForUpcomingEvents(settings)
+        } else {
+            cancelNotificationsForUpcomingEvents()
+        }
     }
 }

@@ -753,11 +753,7 @@ private fun ConnectedAccountsSummary(
     val accountsByProvider = connectedAccounts.groupBy { it.provider }
 
     accountsByProvider.forEach { (provider, accounts) ->
-        val providerIcon = when (provider) {
-            "Google" -> R.drawable.ic_google_provider
-            "Outlook" -> R.drawable.ic_outlook_provider
-            else -> R.drawable.ic_google_provider
-        }
+        val providerIcon = R.drawable.ic_google_provider
 
         Box(
             modifier = Modifier
@@ -933,11 +929,7 @@ private fun ConnectedAccountsSummary(
             )
         ) {
             if (syncInProgress) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(18.dp),
-                    color = EInkTheme.Button.primaryTextColor,
-                    strokeWidth = 2.dp
-                )
+                com.bsplan.app.ui.components.EinkLoadingDotsInline(color = EInkTheme.Button.primaryTextColor)
             } else {
                 Text(text = "Sync Now", fontSize = EInkTheme.Typography.bodyMedium)
             }

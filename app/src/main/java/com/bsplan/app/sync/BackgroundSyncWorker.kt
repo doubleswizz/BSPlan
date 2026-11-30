@@ -47,7 +47,8 @@ class BackgroundSyncWorker(
 ) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result {
-        if (workerAppSettings(applicationContext).syncMode != AppSettings.SyncMode.HYBRID) {
+        val settings = workerAppSettings(applicationContext)
+        if (settings.syncMode != AppSettings.SyncMode.HYBRID) {
             Log.d(TAG, "Private Mode: no background sync")
             return Result.success()
         }
@@ -62,6 +63,15 @@ class BackgroundSyncWorker(
             endMonth.atEndOfMonth()
         )
         Log.i(TAG, "Background sync: " + results.values.groupingBy { it::class.simpleName }.eachCount())
+        // Reschedule upcoming event reminders so newly synced calendar events trigger notifications
+        if (settings.eventNotificationsEnabled) {
+            runCatching {
+                com.bsplan.app.data.db.LocalEventRepository(applicationContext)
+                    .scheduleNotificationsForUpcomingEvents(settings)
+            }.onFailure { e ->
+                Log.w(TAG, "Failed to reschedule event reminders after background sync: ${e.message}")
+            }
+        }
         // Tasks too, when task sync is on (plan step 2.7); it looks at Google before sending
         if (com.bsplan.app.tasksync.TaskSync.isOn(applicationContext)) {
             Log.i(TAG, "Task sync: " + com.bsplan.app.tasksync.TaskSyncRun.run(applicationContext))
@@ -100,7 +110,8 @@ class BackgroundSyncWorker(
         }
 
         internal fun applySchedule(context: Context, intervalHours: Long?, replace: Boolean = true) {
-            val workManager = WorkManager.getInstance(context)
+            val app = context.applicationContext
+            val workManager = WorkManager.getInstance(app)
             if (intervalHours == null) {
                 workManager.cancelUniqueWork(WORK_NAME)
                 Log.i(TAG, "Background sync off")
@@ -114,9 +125,14 @@ class BackgroundSyncWorker(
                         .build()
                 )
                 .build()
-            // UPDATE takes a new interval (same work, its timing kept); KEEP leaves existing work alone
-            val policy = if (replace) ExistingPeriodicWorkPolicy.UPDATE else ExistingPeriodicWorkPolicy.KEEP
+            // One-time UPDATE migrates pre-v1.0.80 com.boox.day.* periodic worker entries cleanly
+            val prefs = app.getSharedPreferences("bsplan_wm_migrations", Context.MODE_PRIVATE)
+            val needsNamespaceUpdate = !prefs.getBoolean("bg_sync_worker_migrated_v81", false)
+            val policy = if (replace || needsNamespaceUpdate) ExistingPeriodicWorkPolicy.UPDATE else ExistingPeriodicWorkPolicy.KEEP
             workManager.enqueueUniquePeriodicWork(WORK_NAME, policy, request)
+            if (needsNamespaceUpdate) {
+                prefs.edit().putBoolean("bg_sync_worker_migrated_v81", true).apply()
+            }
             Log.i(TAG, "Background sync every $intervalHours h (${policy.name})")
         }
     }

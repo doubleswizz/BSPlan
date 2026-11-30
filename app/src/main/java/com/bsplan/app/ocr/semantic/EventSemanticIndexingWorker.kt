@@ -10,7 +10,6 @@ import androidx.work.WorkerParameters
 import com.bsplan.app.data.db.AppDatabase
 import com.bsplan.app.data.db.CalendarEventRepository
 import com.bsplan.app.data.db.LocalEventRepository
-import com.bsplan.app.ocr.OcrQuotaManager
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -78,43 +77,33 @@ class EventSemanticIndexingWorker(
                 return
             }
 
-            val quotaManager = OcrQuotaManager(context.applicationContext)
-            if (!quotaManager.isSemanticExtractionEnabled) {
-                Log.i(TAG, "Skipping event semantic worker enqueue because semantic extraction is disabled (${quotaManager.describeAppliedConfig()})")
-                return
-            }
-
-            // Chunk large batches to stay under WorkManager's 10KB data limit
+            // Chunk large batches to stay under WorkManager's 10KB data limit and run sequentially
+            // so we never multiply dictionary heap usage across parallel workers on 4 GB RAM.
             val chunks = eventIds.chunked(MAX_EVENTS_PER_BATCH)
-
-            if (chunks.size > 1) {
-                Log.i(TAG, "Splitting ${eventIds.size} events into ${chunks.size} batches of max $MAX_EVENTS_PER_BATCH")
-            }
-
-            val workManager = WorkManager.getInstance(context)
-
-            chunks.forEachIndexed { index, chunk ->
+            val requests = chunks.map { chunk ->
                 val inputData = Data.Builder()
                     .putStringArray(KEY_EVENT_IDS, chunk.toTypedArray())
                     .putBoolean(KEY_IS_CALENDAR_EVENT, isCalendarEvent)
                     .build()
 
-                val workRequest = OneTimeWorkRequestBuilder<EventSemanticIndexingWorker>()
+                OneTimeWorkRequestBuilder<EventSemanticIndexingWorker>()
                     .setInputData(inputData)
                     .addTag("semantic_indexing")
                     .build()
-
-                // Use unique work name per chunk to allow parallel processing
-                val workName = if (chunks.size > 1) "${WORK_NAME}_batch_$index" else WORK_NAME
-
-                workManager.enqueueUniqueWork(
-                    workName,
-                    ExistingWorkPolicy.APPEND_OR_REPLACE,
-                    workRequest
-                )
             }
 
-            Log.i(TAG, "Enqueued indexing for ${eventIds.size} events in ${chunks.size} batch(es) (calendar=$isCalendarEvent)")
+            val workManager = WorkManager.getInstance(context)
+            var continuation = workManager.beginUniqueWork(
+                WORK_NAME,
+                ExistingWorkPolicy.APPEND_OR_REPLACE,
+                requests.first()
+            )
+            for (i in 1 until requests.size) {
+                continuation = continuation.then(requests[i])
+            }
+            continuation.enqueue()
+
+            Log.i(TAG, "Enqueued sequential indexing for ${eventIds.size} events in ${chunks.size} batch(es) (calendar=$isCalendarEvent)")
         }
 
         /**
@@ -143,14 +132,8 @@ class EventSemanticIndexingWorker(
     private val calendarEventRepository by lazy { CalendarEventRepository(applicationContext) }
     private val localEventRepository by lazy { LocalEventRepository(applicationContext) }
     private val semanticGeniusService by lazy { SemanticGeniusService(applicationContext) }
-    private val quotaManager by lazy { OcrQuotaManager(applicationContext) }
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
-        if (!quotaManager.isSemanticExtractionEnabled) {
-            Log.i(TAG, "Skipping event semantic worker because semantic extraction is disabled (${quotaManager.describeAppliedConfig()})")
-            return@withContext Result.success()
-        }
-
         val eventIds = inputData.getStringArray(KEY_EVENT_IDS) ?: emptyArray()
         val isCalendarEvent = inputData.getBoolean(KEY_IS_CALENDAR_EVENT, true)
 

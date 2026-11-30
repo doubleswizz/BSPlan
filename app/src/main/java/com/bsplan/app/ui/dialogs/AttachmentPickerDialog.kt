@@ -327,10 +327,7 @@ fun AttachmentPickerDialog(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    CircularProgressIndicator(
-                                        color = EInkTheme.Colors.darkGray,
-                                        strokeWidth = 2.dp
-                                    )
+                                    com.bsplan.app.ui.components.EinkLoadingDotsInline(color = EInkTheme.Colors.darkGray)
                                     Spacer(Modifier.height(12.dp))
                                     Text(
                                         if (selectedFolder == AttachmentFolder.LIBRARY)

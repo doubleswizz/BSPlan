@@ -158,7 +158,7 @@ internal fun BooxFreezeTipCard(onClose: () -> Unit) {
             TipText("2. Leave BSPlan with the Home button, not the ✕ in Recents.")
             Text(
                 text = "While the tablet sleeps, BOOX turns Wi-Fi off, so syncing waits until it wakes. " +
-                    "This is also in Help → Data & Troubleshooting.",
+                    "You can change Freeze Settings anytime from the BOOX Apps screen.",
                 fontSize = EInkTheme.Typography.bodySmall,
                 color = EInkTheme.Colors.darkGray
             )

@@ -8,16 +8,16 @@ import com.google.mlkit.vision.digitalink.recognition.DigitalInkRecognitionModel
 import com.google.mlkit.vision.digitalink.recognition.DigitalInkRecognitionModelIdentifier
 import com.google.mlkit.vision.digitalink.recognition.DigitalInkRecognizer
 import com.google.mlkit.vision.digitalink.recognition.DigitalInkRecognizerOptions
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Manages ML Kit Digital Ink Recognition model downloads and recognizer instances.
@@ -73,15 +73,15 @@ object DigitalInkModelManager {
     private var _activeLanguage = MutableStateFlow(DEFAULT_LANGUAGE)
     val activeLanguage: StateFlow<String> = _activeLanguage.asStateFlow()
 
-    // Download states per language
-    private val downloadStates = mutableMapOf<String, MutableStateFlow<DownloadState>>()
+    // Download states per language (thread-safe across IO / UI threads)
+    private val downloadStates = ConcurrentHashMap<String, MutableStateFlow<DownloadState>>()
 
-    // Models and recognizers (cached)
-    private val models = mutableMapOf<String, DigitalInkRecognitionModel>()
-    private val recognizers = mutableMapOf<String, DigitalInkRecognizer>()
+    // Models and recognizers (cached, thread-safe)
+    private val models = ConcurrentHashMap<String, DigitalInkRecognitionModel>()
+    private val recognizers = ConcurrentHashMap<String, DigitalInkRecognizer>()
 
-    // Prevent concurrent downloads
-    private val downloadInProgress = AtomicBoolean(false)
+    // Per-language in-flight download tracking so concurrent callers genuinely await completion
+    private val inFlightDownloads = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
 
     // Combined state for UI
     private val _languageStates = MutableStateFlow<List<LanguageInfo>>(emptyList())
@@ -149,8 +149,8 @@ object DigitalInkModelManager {
         }
     }
 
-    /** True while a language is downloading: one at a time. */
-    fun isDownloadRunning(): Boolean = downloadInProgress.get()
+    /** True while any language model is downloading. */
+    fun isDownloadRunning(): Boolean = inFlightDownloads.isNotEmpty()
 
     /**
      * Puts [languageTag] on the Other language card, in place of what was there (see [OtherLanguageSwap]).
@@ -228,15 +228,17 @@ object DigitalInkModelManager {
             return@withContext false
         }
 
-        // Prevent concurrent downloads of the same language
-        if (downloadInProgress.getAndSet(true)) {
-            // Another download is in progress, wait for it
-            Log.d(TAG, "Download already in progress, skipping")
-            return@withContext isLanguageDownloaded(languageTag)
+        // If this language is already downloading, await the in-flight job instead of failing early
+        val myDeferred = CompletableDeferred<Boolean>()
+        val existing = inFlightDownloads.putIfAbsent(languageTag, myDeferred)
+        if (existing != null) {
+            Log.d(TAG, "Download already in progress for $languageTag, awaiting result")
+            return@withContext existing.await()
         }
 
+        var succeeded = false
         try {
-            val stateFlow = downloadStates.getOrPut(languageTag) {
+            val stateFlow = downloadStates.computeIfAbsent(languageTag) {
                 MutableStateFlow(DownloadState.NOT_DOWNLOADED)
             }
 
@@ -244,10 +246,12 @@ object DigitalInkModelManager {
             if (isLanguageDownloaded(languageTag)) {
                 Log.i(TAG, "$languageTag model already downloaded")
                 stateFlow.value = DownloadState.READY
+                getOrCreateModel(languageTag)
                 initRecognizer(languageTag)
                 _downloadedCount.value = getDownloadedLanguagesCount()
                 updateLanguageStates()
                 notifyModelReady(languageTag)
+                succeeded = true
                 return@withContext true
             }
 
@@ -274,6 +278,7 @@ object DigitalInkModelManager {
             _downloadedCount.value = getDownloadedLanguagesCount()
             updateLanguageStates()
             notifyModelReady(languageTag)
+            succeeded = true
             return@withContext true
 
         } catch (e: Exception) {
@@ -282,7 +287,8 @@ object DigitalInkModelManager {
             updateLanguageStates()
             return@withContext false
         } finally {
-            downloadInProgress.set(false)
+            inFlightDownloads.remove(languageTag, myDeferred)
+            myDeferred.complete(succeeded)
         }
     }
 
@@ -361,6 +367,8 @@ object DigitalInkModelManager {
             return false
         }
 
+        getOrCreateModel(languageTag)
+        initRecognizer(languageTag)
         _activeLanguage.value = languageTag
         updateLanguageStates()
         Log.i(TAG, "Active language set to $languageTag")
@@ -378,6 +386,8 @@ object DigitalInkModelManager {
         // 1. Saved language is different from current
         // 2. Saved language is downloaded (otherwise fall back to current)
         if (savedLanguage != _activeLanguage.value && isLanguageDownloaded(savedLanguage)) {
+            getOrCreateModel(savedLanguage)
+            initRecognizer(savedLanguage)
             _activeLanguage.value = savedLanguage
             updateLanguageStates()
             Log.i(TAG, "Active language synced from settings: $savedLanguage")

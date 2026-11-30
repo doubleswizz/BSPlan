@@ -1,16 +1,15 @@
 package com.bsplan.app.sync
 
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.bsplan.app.data.model.AccountType
 import com.bsplan.app.data.model.CalendarSelection
 import com.bsplan.app.data.model.ConnectedAccount
 import com.bsplan.app.data.model.ProviderId
-import com.bsplan.app.sync.caldav.CalDavSignInOutcome
-import com.bsplan.app.sync.caldav.calDavSignInOutcome
-import com.bsplan.app.sync.outlook.OutlookAuthManager
 import com.bsplan.app.sync.provider.CalendarProviderException
 import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -69,12 +68,23 @@ import java.time.YearMonth
  */
 class MultiAccountSyncViewModel(
     private val syncManager: MultiAccountSyncManager,
-    private val googleAuthManager: GoogleAuthManager,
-    private val outlookAuthManager: OutlookAuthManager
+    private val googleAuthManager: GoogleAuthManager
 ) : ViewModel() {
 
     companion object {
         private const val TAG = "MultiAccountSyncVM"
+
+        fun factory(context: Context): ViewModelProvider.Factory {
+            val appContext = context.applicationContext
+            return object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    val manager = MultiAccountSyncManager.create(appContext)
+                    val googleAuth = GoogleAuthManager(appContext)
+                    return MultiAccountSyncViewModel(manager, googleAuth) as T
+                }
+            }
+        }
     }
 
     private val syncMutex = Mutex()
@@ -207,13 +217,6 @@ class MultiAccountSyncViewModel(
     // ═══════════════════════════════════════════════════════════════════════════
     // Initialization
     // ═══════════════════════════════════════════════════════════════════════════
-
-    init {
-        // Initialize Outlook MSAL on ViewModel creation
-        viewModelScope.launch {
-            outlookAuthManager.initialize()
-        }
-    }
 
     /**
      * Load all accounts and their calendars.
@@ -393,91 +396,6 @@ class MultiAccountSyncViewModel(
                 _uiState.update { it.copy(isConnectingGoogle = false) }
             }
         }
-    }
-
-    /**
-     * Start Outlook account sign-in flow.
-     * This uses MSAL's callback-based flow (not Intent-based).
-     *
-     * @param activity Activity context
-     * @param accountType OUTLOOK_PERSONAL or OUTLOOK_WORK_SCHOOL
-     */
-    fun addOutlookAccount(activity: Activity, accountType: AccountType = AccountType.OUTLOOK_PERSONAL) {
-        if (accountType.providerId != ProviderId.OUTLOOK) {
-            Log.w(TAG, "Invalid account type for Outlook sign-in: ${accountType.key}")
-            return
-        }
-
-
-        viewModelScope.launch {
-            try {
-                _uiState.update { it.copy(isLoading = true, error = null) }
-
-                val result = syncManager.addAccountInteractive(activity, accountType)
-
-                if (result.isSuccess) {
-                    val account = result.getOrThrow()
-                    Log.i(TAG, "Outlook sign-in successful: ${account.email}")
-
-                    // Reload all accounts to update UI - MUST wait for completion
-                    // so that syncAccount() can find the account in state and set isSyncing=true
-                    loadAccounts().join()
-
-                    // AUTO-SYNC: Trigger initial sync for the newly added account
-                    // This fetches events from the calendar and populates the Events grid
-                    syncWindowPlanner.clear()
-                    Log.i(TAG, "Starting initial sync for newly added account: ${account.email}")
-                    syncAccount(account.id)
-                } else {
-                    val error = result.exceptionOrNull()
-                    if (error is CalendarProviderException.CancelledException) {
-                        // User cancelled - don't show error
-                        _uiState.update { it.copy(isLoading = false) }
-                    } else {
-                        // The provider's text is already a full message ("Microsoft sign-in failed …")
-                        _uiState.update {
-                            it.copy(
-                                isLoading = false,
-                                error = error?.message ?: "Microsoft sign-in failed"
-                            )
-                        }
-                    }
-                }
-
-            } catch (e: Exception) {
-                Log.e(TAG, "Error during Outlook sign-in", e)
-                _uiState.update {
-                    it.copy(
-                        isLoading = false,
-                        error = "Sign-in error: ${e.message}"
-                    )
-                }
-            }
-        }
-    }
-
-    /**
-     * Sign in to a CalDAV account from the "iCloud & more" form (plan step 3.6), or again to one whose
-     * password the server refused (same server and name: same account, its choices kept). [trust] is
-     * a certificate the user has just trusted; otherwise the one trusted before is used. A new
-     * account is synced at once, like a new Google or Outlook account.
-     */
-    internal suspend fun signInCalDav(
-        type: AccountType,
-        address: String,
-        name: String,
-        password: String,
-        trust: String? = null,
-        choice: com.bsplan.app.sync.caldav.CalDavUseChoice? = null
-    ): CalDavSignInOutcome {
-        val before = syncManager.trustedCalDavCertificate(address, name)
-        val outcome = calDavSignInOutcome(syncManager.addCalDavAccount(type, address, name, password, trust ?: before, choice), type, before)
-        if (outcome is CalDavSignInOutcome.Connected) {
-            Log.i(TAG, "CalDAV sign-in successful (${type.key})")
-            loadAccounts().join()
-            syncAccount(outcome.account.id)
-        }
-        return outcome
     }
 
     /**
@@ -772,13 +690,6 @@ class MultiAccountSyncViewModel(
             }
             emptyMap()
         }
-    }
-
-    /** "Use for: Calendars" on a CalDAV account (owner decision 78): on, its calendars are read and synced again. */
-    fun setCalDavCalendarsOn(accountId: String, on: Boolean): kotlinx.coroutines.Job = viewModelScope.launch {
-        syncManager.setCalDavCalendarsOn(accountId, on)
-        loadAccounts().join()
-        if (on) syncAccount(accountId)
     }
 
     /**

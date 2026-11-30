@@ -40,6 +40,9 @@ class DigitalInkService(
 
         private const val ROWS_PER_PAGE = 10
 
+        /** BOOX's MyScript gives no per-word confidence; page reading stores this */
+        private const val WHOLE_TEXT_CONFIDENCE = 0.9f
+
         /**
          * Create an instance using application context.
          */
@@ -138,12 +141,14 @@ class DigitalInkService(
 
         // Group strokes by slot using unified algorithm (dominant vertical overlap,
         // matching visual overlay row boundaries exactly via calculateRowBounds)
-        val strokesBySlot = groupStrokesByRow(allStrokes, canvasHeight, controlColumnPx, topOffset = topOffset)
+        val rowCount = maxOf(ROWS_PER_PAGE, com.bsplan.app.tasks.TaskPagination.screenRowCount)
+        val strokesBySlot = groupStrokesByRow(allStrokes, canvasHeight, controlColumnPx, rowCount = rowCount, topOffset = topOffset)
+        val slotCount = maxOf(rowCount, (strokesBySlot.keys.maxOrNull() ?: -1) + 1)
 
         // Recognize ALL slots in PARALLEL with fault isolation
         // supervisorScope ensures one slot failure doesn't cancel others
         val results = supervisorScope {
-            (0 until ROWS_PER_PAGE).map { slotIndex ->
+            (0 until slotCount).map { slotIndex ->
                 async(Dispatchers.Default) {
                     try {
                         recognizeSlot(
@@ -163,15 +168,16 @@ class DigitalInkService(
 
         val elapsed = System.currentTimeMillis() - startTime
         val nonEmptyCount = results.count { !it.isEmpty }
-        Log.i(TAG, "Extraction complete for $pageId: $nonEmptyCount/${ROWS_PER_PAGE} slots with text (${elapsed}ms)")
+        Log.i(TAG, "Extraction complete for $pageId: $nonEmptyCount/$slotCount slots with text (${elapsed}ms)")
 
         return results
     }
 
     /**
-     * Check if service is ready (model downloaded).
+     * Check if at least one on-device handwriting reader is ready (BOOX MyScript or downloaded ML Kit model).
      */
-    suspend fun isReady(): Boolean = DigitalInkModelManager.isModelReady()
+    suspend fun isReady(): Boolean =
+        BooxHandwritingReader.isAvailable(context) || DigitalInkModelManager.isModelReady()
 
     // ═══════════════════════════════════════════════════════════════════════════
     // Generic Stroke Recognition (for lasso selection, etc.)
@@ -201,12 +207,14 @@ class DigitalInkService(
             return RecognitionResult("", 0f, true)
         }
 
+        booxReading(strokes)?.let { return RecognitionResult(it, WHOLE_TEXT_CONFIDENCE, false) }
+
         if (!isReady()) {
             Log.w(TAG, "recognizeStrokes: Model not ready")
             return RecognitionResult("", 0f, true)
         }
 
-        val recognizer = DigitalInkModelManager.getActiveRecognizer()
+        val recognizer = DigitalInkModelManager.ensureActiveRecognizer()
         if (recognizer == null) {
             Log.w(TAG, "recognizeStrokes: No recognizer available")
             return RecognitionResult("", 0f, true)
@@ -302,7 +310,9 @@ class DigitalInkService(
             return SlotResult(slotIndex, "", 0f, true)
         }
 
-        val recognizer = DigitalInkModelManager.getActiveRecognizer()
+        booxReading(strokes)?.let { return SlotResult(slotIndex, it, WHOLE_TEXT_CONFIDENCE, false) }
+
+        val recognizer = DigitalInkModelManager.ensureActiveRecognizer()
         if (recognizer == null) {
             Log.w(TAG, "No recognizer available for slot $slotIndex")
             return SlotResult(slotIndex, "", 0f, true)
@@ -341,6 +351,12 @@ class DigitalInkService(
             SlotResult(slotIndex, "", 0f, true)
         }
     }
+
+    /**
+     * BOOX's own MyScript reading (BooxHandwritingReader), tidied; null where ML Kit reads.
+     */
+    private suspend fun booxReading(strokes: List<Stroke>): String? =
+        BooxHandwritingReader.read(context, strokes, DigitalInkModelManager.activeLanguage.value)?.let(::tidy)?.ifEmpty { null }
 
     /**
      * Convert BSPlan strokes to ML Kit Ink format.

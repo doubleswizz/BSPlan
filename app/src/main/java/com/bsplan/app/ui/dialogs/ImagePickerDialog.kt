@@ -179,7 +179,7 @@ fun ImagePickerDialog(
                             modifier = Modifier.fillMaxSize(),
                             contentAlignment = Alignment.Center
                         ) {
-                            CircularProgressIndicator(color = EInkTheme.Colors.primary)
+                            com.bsplan.app.ui.components.EinkLoadingDots()
                         }
                     }
                     images.isEmpty() -> {
@@ -300,11 +300,7 @@ private fun ImageThumbnail(
                         )
                     }
                     else -> {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(EInkTheme.Global.iconSize),
-                            color = EInkTheme.Colors.gray,
-                            strokeWidth = 2.dp
-                        )
+                        com.bsplan.app.ui.components.EinkLoadingDotsInline(color = EInkTheme.Colors.gray)
                     }
                 }
             }

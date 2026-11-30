@@ -161,9 +161,12 @@ object SleepScreenPublisher {
         }
     }
 
-    /** Deletes BSPlan's sleep images, in its folder and BOOX's copies in Pictures/, except [keep]. */
+    /** Deletes BSPlan's sleep images, in its folder, legacy BooxDay folder, and BOOX's copies in Pictures/, except [keep]. */
     private fun deleteImages(keep: Set<String>) {
-        listOfNotNull(folder(), folder().parentFile).forEach { dir ->
+        val picturesDir = folder().parentFile
+        val legacyDir = picturesDir?.let { File(it, "BooxDay") }
+        listOfNotNull(folder(), legacyDir, picturesDir).distinct().forEach { dir ->
+            if (!dir.exists()) return@forEach
             runCatching {
                 dir.listFiles { f -> isOurImage(f.name) && f.isFile && f.name !in keep }
                     ?.forEach { if (!it.delete()) Log.w(TAG, "Could not delete ${it.absolutePath}") }
@@ -212,7 +215,11 @@ object SleepScreenPublisher {
     private fun write(bitmap: Bitmap, name: String): File {
         val dir = folder().apply { mkdirs() }
         val tmp = File(dir, "$NAME_PREFIX.tmp")
-        tmp.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        val ok = tmp.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        if (!ok) {
+            tmp.delete()
+            throw java.io.IOException("Failed to encode PNG for $name")
+        }
         val target = File(dir, name)
         if (!tmp.renameTo(target)) {
             target.delete()

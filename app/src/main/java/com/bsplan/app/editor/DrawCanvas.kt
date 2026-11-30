@@ -71,6 +71,7 @@ import com.bsplan.app.editor.utils.ERASER_WIDTH
 import com.bsplan.app.editor.utils.Eraser
 import com.bsplan.app.editor.utils.Pen
 import com.bsplan.app.editor.utils.calculateBoundingBox
+import com.bsplan.app.editor.utils.computeCanvasLimitRect
 import com.bsplan.app.editor.utils.copyInput
 import com.bsplan.app.editor.utils.copyInputToSimplePointF
 import com.bsplan.app.editor.utils.getModifiedStrokeEndpoints
@@ -171,6 +172,9 @@ class DrawCanvas(
     private val logCanvasObserver = TaggedLog("CanvasObservers")
     private val log = TaggedLog("DrawCanvas")
     var lastStrokeEndTime: Long = 0
+    // Monotonic elapsed-realtime timestamps for Scribble-to-Erase grace window (clock-independent across Onyx SDK & AndroidStylusInput)
+    @Volatile private var lastStrokeStartElapsedMs: Long = 0L
+    @Volatile private var lastStrokeEndElapsedMs: Long = 0L
     // PERFORMANCE: Prevent redundant setupSurface calls
     private var surfaceUpdateInProgress = false
     private var lastSurfaceUpdateCompletionTime: Long = 0
@@ -207,6 +211,9 @@ class DrawCanvas(
         log.d("Detached from window")
         cancelAndroidPen()
         surfaceReady = false
+        if (sharedCanvas.get() === this) {
+            sharedTouchHelperGeneration++
+        }
         finishStylusContact()
         // PERFORMANCE FIX: Cancel all observer coroutines when detached
         cancelObservers()
@@ -372,6 +379,7 @@ class DrawCanvas(
         private var sharedTouchHelper: TouchHelper? = null
         private var sharedCanvasHash: Int? = null
         private var sharedCanvas = WeakReference<DrawCanvas>(null)
+        @Volatile private var sharedTouchHelperGeneration: Long = 0L
 
         fun dispatchAndroidStylusEvent(event: MotionEvent): Boolean =
             sharedCanvas.get()?.dispatchAndroidPen(event) ?: false
@@ -409,6 +417,7 @@ class DrawCanvas(
                 sharedCanvas = WeakReference(canvas)
                 sharedTouchHelper = newHelper
                 sharedCanvasHash = currentHash
+                sharedTouchHelperGeneration++
                 newHelper to true
             }
         }
@@ -565,6 +574,17 @@ class DrawCanvas(
         fun isCurrentTouchGestureRejectedForPalm(): Boolean =
             lastFingerGestureRejected || isPalmRejectionActive()
 
+        /**
+         * Clears transient stylus hover/contact/palm-rejection state when focus leaves the canvas
+         * (pause, window blur, external modal surface, or blocking overlay) so a missed HOVER_EXIT
+         * or pen-up can never leave touch overlays locked out.
+         */
+        fun clearTransientStylusState() {
+            isStylusHovering = false
+            lastFingerGestureRejected = false
+            sharedCanvas.get()?.finishStylusContact()
+        }
+
         // How long the pen must rest before completed strokes are posted to the surface.
         // Above the ~190 ms a stroke's live ink stays on the panel, well below the system's own
         // pen-up repaint (~570 ms). See schedulePenRestBlit().
@@ -617,6 +637,25 @@ class DrawCanvas(
         val mainScreenModalVisible = MutableStateFlow(false)
         val canvasHostModalVisible = MutableStateFlow(false)
 
+        // Ref-counted modal overlay tokens so overlapping dialogs/menus/popups never clear each other's raw-drawing block.
+        private val modalBlockTokens = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+        fun acquireModalBlock(token: String) {
+            modalBlockTokens.add(token)
+            mainScreenModalVisible.value = true
+        }
+
+        fun releaseModalBlock(token: String) {
+            modalBlockTokens.remove(token)
+            if (modalBlockTokens.isEmpty()) {
+                mainScreenModalVisible.value = false
+            }
+        }
+
+        fun setModalBlock(token: String, visible: Boolean) {
+            if (visible) acquireModalBlock(token) else releaseModalBlock(token)
+        }
+
         // The Memos page map is open (Oct 2026, Phase 0 spike): the pen layer is off like under any popup,
         // but the map's own session turns it off and back on (beginMapSession / endMapSession), in the
         // order that keeps the map out of the pen layer. So it isn't one of the overlay observer's flows.
@@ -636,6 +675,7 @@ class DrawCanvas(
          */
         fun acquireExternalRawSurface() {
             externalRawSurfaceActive = true
+            clearTransientStylusState()
             val active = sharedCanvas.get()
             val helper = sharedTouchHelper
             try {
@@ -650,6 +690,7 @@ class DrawCanvas(
             active?.rawDrawingOpened = false
             sharedTouchHelper = null
             sharedCanvasHash = null
+            sharedTouchHelperGeneration++
         }
 
         /**
@@ -713,6 +754,14 @@ class DrawCanvas(
          * Without it, the 50ms disable cycle causes stroke loss during fast drawing.
          * See: CLAUDE.md "Critical Bug Fixes" and memory.md section 14
          */
+        private fun canReenableSharedHelper(helper: TouchHelper, expectedGeneration: Long): Boolean {
+            if (isCanvasInputBlockedByOverlay() || viewportMoving) return false
+            if (sharedTouchHelper !== helper || sharedTouchHelperGeneration != expectedGeneration) return false
+            val canvas = sharedCanvas.get() ?: return false
+            return canvas.isAttachedToWindow && canvas.hasWindowFocus() &&
+                canvas.rawDrawingOpened && canvas.state.isDrawing
+        }
+
         fun flushUIUpdates() {
             val helper = sharedTouchHelper ?: return
             // ⚠️ CRITICAL GUARD: DO NOT REMOVE - prevents stroke loss during fast drawing
@@ -722,18 +771,19 @@ class DrawCanvas(
             }
             // A view move holds the pen paused; its finish shows the screen anyway
             if (viewportMoving) return
+            val helperGen = sharedTouchHelperGeneration
             PageDataManager.setTransitioning(true)
             try {
                 helper.setRawDrawingEnabled(false)
                 // Post re-enable to give Android one frame to rasterize
                 android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
                     try {
-                        if (isCanvasInputBlockedByOverlay()) {
-                            Log.i("DrawCanvas", "RACE_DEBUG: flushUIUpdates leaving raw drawing disabled because a blocking overlay is open")
+                        if (!canReenableSharedHelper(helper, helperGen)) {
+                            Log.i("DrawCanvas", "RACE_DEBUG: flushUIUpdates leaving raw drawing disabled (overlay/focus/helper changed)")
                         } else {
                             Log.i("DrawCanvas", "RACE_DEBUG: flushUIUpdates re-enabling raw drawing")
                             helper.setRawDrawingEnabled(true)
-                            setEraserTrail(helper)  // The firmware forgets it on enable
+                            sharedCanvas.get()?.updatePenAndStroke() ?: setEraserTrail(helper)
                         }
                     } finally {
                         PageDataManager.setTransitioning(false)
@@ -757,6 +807,7 @@ class DrawCanvas(
         fun forceUnfreeze() {
             val helper = sharedTouchHelper ?: return
             if (viewportMoving) return  // see flushUIUpdates
+            val helperGen = sharedTouchHelperGeneration
             try {
                 pendingUnfreezeRunnable?.let { unfreezeHandler.removeCallbacks(it) }
                 helper.setRawDrawingEnabled(false)
@@ -765,11 +816,11 @@ class DrawCanvas(
                 val resume = Runnable {
                     pendingUnfreezeRunnable = null
                     val currentHelper = sharedTouchHelper ?: return@Runnable
-                    if (isCanvasInputBlockedByOverlay()) {
-                        Log.i("DrawCanvas", "UNFREEZE: Keeping raw drawing disabled because a blocking overlay is open")
+                    if (!canReenableSharedHelper(currentHelper, helperGen)) {
+                        Log.i("DrawCanvas", "UNFREEZE: Keeping raw drawing disabled (overlay/focus/helper changed)")
                     } else {
                         currentHelper.setRawDrawingEnabled(true)
-                        setEraserTrail(currentHelper)  // The firmware forgets it on enable
+                        sharedCanvas.get()?.updatePenAndStroke() ?: setEraserTrail(currentHelper)
                     }
                 }
                 pendingUnfreezeRunnable = resume
@@ -834,6 +885,7 @@ class DrawCanvas(
 
         override fun onBeginRawDrawing(p0: Boolean, p1: TouchPoint?) {
             beginStylusContact()
+            lastStrokeStartElapsedMs = SystemClock.elapsedRealtime()
             log.i("RAW_IN[${canvasOwnerId()}]: onBeginRawDrawing p0=$p0")
         }
 
@@ -881,7 +933,9 @@ class DrawCanvas(
                 return
             }
 
-            val currentLastStrokeEndTime = lastStrokeEndTime
+            val previousStrokeEndElapsed = lastStrokeEndElapsedMs
+            val currentStrokeStartElapsed = if (lastStrokeStartElapsedMs > 0L) lastStrokeStartElapsedMs else SystemClock.elapsedRealtime()
+            lastStrokeEndElapsedMs = SystemClock.elapsedRealtime()
             lastStrokeEndTime = System.currentTimeMillis()
             // sometimes UI will get refreshed and frozen before we draw all the strokes.
             // I think, its because of doing it in separate thread. Commented it for now, to
@@ -963,7 +1017,6 @@ class DrawCanvas(
                     val currentPen = currentState.pen
                     val currentPenSettings = currentState.penSettings[currentPen.penName]!!
                     val scaledPoints = copyInput(plist.points, pageScroll, pageZoom)
-                    val firstPointTime = plist.points.first().timestamp
 
                     coroutineScope.launch(Dispatchers.Main.immediate) {
                         withDrawingLock("raw-draw") {
@@ -972,8 +1025,8 @@ class DrawCanvas(
                                 scaledPoints,
                                 history,
                                 currentPen,
-                                currentLastStrokeEndTime,
-                                firstPointTime
+                                previousStrokeEndElapsed,
+                                currentStrokeStartElapsed
                             )
                             if (erasedByScribbleDirtyRect.isNullOrEmpty()) {
                                 // draw the stroke
@@ -1047,9 +1100,6 @@ class DrawCanvas(
         override fun onEndRawErasing(p0: Boolean, p1: TouchPoint?) {
             finishStylusContact()
             isErasing = false
-            // Phase 6 (Oct 2026): the unused OpenGL eraser renderer is gone; its setting was on by
-            // default, so the display scheme reset after erasing stays exactly as it was.
-            restoreDefaults(this@DrawCanvas)
         }
 
         override fun onRawErasingTouchPointListReceived(plist: TouchPointList?) {
@@ -1121,20 +1171,24 @@ class DrawCanvas(
                 }
             }
 
-            // Phase 3 (Oct 2026): which thread erases — decides whether erase moves under withDrawingLock
-            log.d("ERASE_THREAD: ${Thread.currentThread().name}")
-            val zoneEffected = handleErase(
-                this@DrawCanvas.page,
-                history,
-                points,
-                eraser = getActualState().eraser
-            )
-            showErasedPage(penUpMs, eraserEnd, trailArea, zoneEffected)
-            if (zoneEffected != null) {
-                // TASKS-ONLY: Signal eraser completion for auto-clearing empty task rows
-                // Only emit in Tasks mode (!isMemosCanvas) to ensure Memos is completely unaffected
-                if (!isMemosCanvas) {
-                    eraserCompleted.tryEmit(zoneEffected)
+            // Guard erase mutations under drawingLock so concurrent draw/page-switch/save work never races
+            val activeEraser = getActualState().eraser
+            coroutineScope.launch(Dispatchers.Main.immediate) {
+                val zoneEffected = withDrawingLock("raw-erase") {
+                    handleErase(
+                        this@DrawCanvas.page,
+                        history,
+                        points,
+                        eraser = activeEraser
+                    )
+                }
+                showErasedPage(penUpMs, eraserEnd, trailArea, zoneEffected)
+                if (zoneEffected != null) {
+                    // TASKS-ONLY: Signal eraser completion for auto-clearing empty task rows
+                    // Only emit in Tasks mode (!isMemosCanvas) to ensure Memos is completely unaffected
+                    if (!isMemosCanvas) {
+                        eraserCompleted.tryEmit(zoneEffected)
+                    }
                 }
             }
         }
@@ -1643,17 +1697,19 @@ class DrawCanvas(
                     }
                     // Keep the callback registered for surface recreation (resize/app return).
                     cancelAndroidPen()
-                    // CRITICAL FIX: Always close raw drawing for THIS canvas's TouchHelper
-                    // Previously checked referencedSurfaceView which is a global variable that
-                    // gets overwritten by whichever canvas created its TouchHelper last.
-                    // This caused orphaned TouchHelpers that corrupted the Onyx SDK state.
-                    if (::touchHelper.isInitialized && rawDrawingOpened) {
-                        if (PERF_LOGS) log.i("TOUCH_TRACE[$canvasName]: Closing raw drawing on surface destroy")
-                        touchHelper.closeRawDrawing()
-                        rawDrawingOpened = false
-                    }
+                    // Disable raw drawing BEFORE closing to satisfy Onyx SDK lifecycle ordering.
                     if (::touchHelper.isInitialized) {
                         onSurfaceDestroy(this@DrawCanvas, touchHelper)
+                        if (rawDrawingOpened) {
+                            if (PERF_LOGS) log.i("TOUCH_TRACE[$canvasName]: Closing raw drawing on surface destroy")
+                            runCatching { touchHelper.closeRawDrawing() }
+                            rawDrawingOpened = false
+                        }
+                    }
+                    if (sharedCanvas.get() === this@DrawCanvas) {
+                        sharedTouchHelper = null
+                        sharedCanvasHash = null
+                        sharedTouchHelperGeneration++
                     }
                 }
             }
@@ -1832,8 +1888,17 @@ class DrawCanvas(
             onFocusChange.collect { hasFocus ->
                 if (hasFocus) {
                     state.checkForSelectionsAndMenus()
-                    updatePenAndStroke() // The setting might been changed by other app.
-                    drawCanvasToView(null)
+                    if (isAttachedToWindow && surfaceReady && memoModeChanged.value == isMemosCanvas) {
+                        drawCanvasToView(null)
+                        if (state.isDrawing && !isCanvasInputBlockedByOverlay()) {
+                            if (rawDrawingOpened) {
+                                touchHelper.setRawDrawingEnabled(true)
+                                updatePenAndStroke()
+                            } else {
+                                updateActiveSurface(force = true)
+                            }
+                        }
+                    }
                 } else {
                     isDrawing.emit(false)
                 }
@@ -1977,6 +2042,7 @@ class DrawCanvas(
                 log.i("Observer received overlayInputBlocked=$isInputBlocked, state.isDrawing=${state.isDrawing}, rawDrawingOpened=$rawDrawingOpened")
                 if (isInputBlocked) {
                     log.i("Blocking overlay open - disabling raw drawing")
+                    clearTransientStylusState()
                     if (rawDrawingOpened) {
                         touchHelper.setRawDrawingEnabled(false)
                     }
@@ -2321,67 +2387,60 @@ class DrawCanvas(
     }
 
     private fun handleImage(imageUri: Uri) {
-        // Convert the image to a software-backed bitmap
-        val imageBitmap = uriToBitmap(context, imageUri)?.asImageBitmap()
-        if (imageBitmap == null)
-            showHint("There was an error during image processing.", coroutineScope)
-        val softwareBitmap =
-            imageBitmap?.asAndroidBitmap()?.copy(Bitmap.Config.ARGB_8888, true)
-        if (softwareBitmap != null) {
-            addImageByUri.value = null
-
-            // Get the original image dimensions
-            val originalWidth = softwareBitmap.width
-            val originalHeight = softwareBitmap.height
-
-            // Calculate available canvas space with margins for the mini toolbar
-            // The selection toolbar appears above the selection
-            val topMargin = 200  // Space for mini toolbar above the image
-            val sideMargin = 20
-            val bottomMargin = 20
-            val availableWidth = page.viewWidth - (sideMargin * 2)
-            val availableHeight = page.viewHeight - topMargin - bottomMargin
-
-            // Calculate scale factor if image is larger than available space
-            var finalWidth = originalWidth
-            var finalHeight = originalHeight
-            var bitmapToUse = softwareBitmap
-
-            if (originalWidth > availableWidth || originalHeight > availableHeight) {
-                val scaleX = availableWidth.toFloat() / originalWidth
-                val scaleY = availableHeight.toFloat() / originalHeight
-                val scale = minOf(scaleX, scaleY)
-
-                finalWidth = (originalWidth * scale).toInt()
-                finalHeight = (originalHeight * scale).toInt()
-
-                // Scale the bitmap
-                bitmapToUse = Bitmap.createScaledBitmap(softwareBitmap, finalWidth, finalHeight, true)
-            }
-
-            // Calculate position: center horizontally, but push down to leave room for toolbar at top
-            val centerX = (page.viewWidth - finalWidth) / 2 + page.scroll.x.toInt()
-            // Position image below the toolbar space, centered in remaining area
-            val centerY = topMargin + (availableHeight - finalHeight) / 2 + page.scroll.y.toInt()
-            val imageToSave = Image(
-                x = centerX,
-                y = centerY,
-                height = finalHeight,
-                width = finalWidth,
-                uri = imageUri.toString(),
-                pageId = page.currentPageId
-            )
-            drawImage(
-                context, page.windowedCanvas, imageToSave, -page.scroll
-            )
-            selectImage(coroutineScope, page, state, imageToSave)
-            // image will be added to database when released, the same as with paste element.
-            state.selectionState.placementMode = PlacementMode.Paste
-            // make sure, that after regaining focus, we wont go back to drawing mode
-        } else {
-            // Handle cases where the bitmap could not be created
-            Log.e("ImageProcessing", "Failed to create software bitmap from URI.")
+        // Decode image bounds ONLY — avoids allocating/copying/scaling an unused full-resolution bitmap
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        val decodedOk = try {
+            context.contentResolver.openInputStream(imageUri)?.use { stream ->
+                android.graphics.BitmapFactory.decodeStream(stream, null, bounds)
+                bounds.outWidth > 0 && bounds.outHeight > 0
+            } ?: false
+        } catch (e: Exception) {
+            Log.e("ImageProcessing", "Failed to read bounds for $imageUri: ${e.message}", e)
+            false
         }
+        if (!decodedOk) {
+            showHint("There was an error during image processing.", coroutineScope)
+            Log.e("ImageProcessing", "Failed to decode image bounds from URI: $imageUri")
+            return
+        }
+
+        addImageByUri.value = null
+
+        val originalWidth = bounds.outWidth
+        val originalHeight = bounds.outHeight
+
+        // Calculate available canvas space with margins for the mini toolbar
+        val topMargin = 200  // Space for mini toolbar above the image
+        val sideMargin = 20
+        val bottomMargin = 20
+        val availableWidth = (page.viewWidth - (sideMargin * 2)).coerceAtLeast(1)
+        val availableHeight = (page.viewHeight - topMargin - bottomMargin).coerceAtLeast(1)
+
+        var finalWidth = originalWidth
+        var finalHeight = originalHeight
+        if (originalWidth > availableWidth || originalHeight > availableHeight) {
+            val scale = minOf(
+                availableWidth.toFloat() / originalWidth,
+                availableHeight.toFloat() / originalHeight
+            )
+            finalWidth = (originalWidth * scale).toInt().coerceAtLeast(1)
+            finalHeight = (originalHeight * scale).toInt().coerceAtLeast(1)
+        }
+
+        val centerX = (page.viewWidth - finalWidth) / 2 + page.scroll.x.toInt()
+        val centerY = topMargin + (availableHeight - finalHeight) / 2 + page.scroll.y.toInt()
+        val imageToSave = Image(
+            x = centerX,
+            y = centerY,
+            height = finalHeight,
+            width = finalWidth,
+            uri = imageUri.toString(),
+            pageId = page.currentPageId
+        )
+        drawImage(context, page.windowedCanvas, imageToSave, -page.scroll)
+        selectImage(coroutineScope, page, state, imageToSave)
+        // image will be added to database when released, the same as with paste element.
+        state.selectionState.placementMode = PlacementMode.Paste
     }
 
 
@@ -2637,22 +2696,27 @@ class DrawCanvas(
                 convertDpToPixel(40.dp, context).toInt() else 0
 
             val screenWidth = context.resources.displayMetrics.widthPixels
-            val excludeRect =
-                if (GlobalAppSettings.current.toolbarPosition == AppSettings.Position.Top) {
+            val toolbarAtTop = GlobalAppSettings.current.toolbarPosition == AppSettings.Position.Top
+            val excludeRects: List<Rect> = if (toolbarHeight > 0) {
+                val excludeRect = if (toolbarAtTop) {
                     Rect(0, 0, screenWidth, toolbarHeight)
                 } else {
                     Rect(0, viewHeight - toolbarHeight, screenWidth, viewHeight)
                 }
+                listOf(excludeRect)
+            } else {
+                emptyList()
+            }
 
             // For Tasks tab, exclude the left control column from the raw input area
-            val controlWidthPx = convertDpToPixel(TASKS_CONTROL_COLUMN_WIDTH, context).toInt()
-            val limitRect = if (GlobalAppSettings.current.toolbarPosition == AppSettings.Position.Top) {
-                if (!isMemosCanvas) Rect(controlWidthPx, toolbarHeight, viewWidth, viewHeight)
-                else Rect(0, toolbarHeight, viewWidth, viewHeight)
-            } else {
-                if (!isMemosCanvas) Rect(controlWidthPx, 0, viewWidth, viewHeight - toolbarHeight)
-                else Rect(0, 0, viewWidth, viewHeight - toolbarHeight)
-            }
+            val controlWidthPx = if (!isMemosCanvas) convertDpToPixel(TASKS_CONTROL_COLUMN_WIDTH, context).toInt() else 0
+            val limitRect = computeCanvasLimitRect(
+                viewWidth = viewWidth,
+                viewHeight = viewHeight,
+                toolbarHeight = toolbarHeight,
+                toolbarAtTop = toolbarAtTop,
+                controlColumnLeftPx = controlWidthPx
+            )
 
             if (PERF_LOGS) log.i("TOUCH_TRACE[$canvasName]: reactivateRawDrawing START - limitRect=$limitRect, rawDrawingOpened=$rawDrawingOpened, touchHelper=${touchHelper.hashCode()}")
 
@@ -2720,14 +2784,15 @@ class DrawCanvas(
 
                     // Step 3: Set new limit/exclude rects (will be applied on next open)
                     opId = nextOpId()
-                    if (PERF_LOGS) log.i("TOUCH_TRACE[$canvasName]: [$opId] Calling setLimitRect($limitRect) & setExcludeRect($excludeRect)")
-                    touchHelper.setLimitRect(mutableListOf(limitRect)).setExcludeRect(listOf(excludeRect))
+                    if (PERF_LOGS) log.i("TOUCH_TRACE[$canvasName]: [$opId] Calling setLimitRect($limitRect) & setExcludeRect($excludeRects)")
+                    touchHelper.setLimitRect(mutableListOf(limitRect)).setExcludeRect(excludeRects)
                     if (PERF_LOGS) log.i("TOUCH_TRACE[$canvasName]: [$opId] setLimitRect/setExcludeRect completed")
 
                     // Step 4: Open fresh session - limit rect is applied HERE
                     opId = nextOpId()
                     if (PERF_LOGS) log.i("TOUCH_TRACE[$canvasName]: [$opId] Calling openRawDrawing()")
                     touchHelper.openRawDrawing()
+                    runCatching { touchHelper.enableSideBtnErase(true) }
                     if (PERF_LOGS) log.i("TOUCH_TRACE[$canvasName]: [$opId] openRawDrawing() completed")
                     rawDrawingOpened = true
 
@@ -2741,23 +2806,17 @@ class DrawCanvas(
                         drawCanvasToView(null)
                     }
 
-                    // ⚠️ NO-TOUCH ZONE: STALE STROKE STYLE FIX (Dec 2025 - Codex)
-                    // Ensure stroke style is applied to the fresh raw drawing session.
-                    // Without this, first stroke after tab switch uses stale style (gray/eraser).
-                    // See: CLAUDE.md "Critical Bug Fixes" and memory.md section 14
-                    updatePenAndStroke()
-
-                    // Step 6: Enable raw drawing (freezes screen for stylus input)
-                    // OVERLAY_FIX: Don't enable if a dialog is blocking input.
-                    // SDK lifecycle (steps 1-5) is complete — session is open, pen is set.
-                    // Overlay dismiss handler will call setRawDrawingEnabled(true) later.
-                    if (!isCanvasInputBlockedByOverlay()) {
+                    // Step 6: Enable raw drawing (freezes screen for stylus input), then assert pen style
+                    // AFTER enabling because Onyx firmware can reset stroke style & eraser trail on enable.
+                    if (state.isDrawing && !isCanvasInputBlockedByOverlay()) {
                         opId = nextOpId()
                         if (PERF_LOGS) log.i("TOUCH_TRACE[$canvasName]: [$opId] Calling setRawDrawingEnabled(true)")
                         touchHelper.setRawDrawingEnabled(true)
                         if (PERF_LOGS) log.i("TOUCH_TRACE[$canvasName]: [$opId] setRawDrawingEnabled(true) completed")
+                        updatePenAndStroke()
                     } else {
-                        log.i("OVERLAY_FIX[$canvasName]: reactivateRawDrawing opened session but leaving disabled - blocking overlay is open")
+                        updatePenAndStroke()
+                        log.i("OVERLAY_FIX[$canvasName]: reactivateRawDrawing opened session but leaving disabled - blocking overlay or non-drawing state")
                     }
 
                     if (PERF_LOGS) log.i("TOUCH_TRACE[$canvasName]: reactivateRawDrawing SUCCESS")
@@ -2842,6 +2901,8 @@ class DrawCanvas(
                 val toolbarHeight =
                     if (state.hasInternalToolbar && state.isToolbarOpen) convertDpToPixel(40.dp, context).toInt() else 0
 
+                val controlColumnLeftPx =
+                    if (!isMemosCanvas) convertDpToPixel(TASKS_CONTROL_COLUMN_WIDTH, context).toInt() else 0
                 val startSetup = if (PERF_LOGS) System.currentTimeMillis() else 0L
                 val allowStartupRawDrawingOpen = !isStartupRawDrawingCaptureBlocked()
                 withRawDrawingOwner("setupSurface-$canvasName") {
@@ -2849,7 +2910,8 @@ class DrawCanvas(
                         this@DrawCanvas,
                         touchHelper,
                         toolbarHeight,
-                        allowRawDrawingOpen = allowStartupRawDrawingOpen
+                        allowRawDrawingOpen = allowStartupRawDrawingOpen,
+                        controlColumnLeftPx = controlColumnLeftPx
                     )
                 }
                 if (!rawDrawingOpened && !isCanvasInputBlockedByOverlay() && !allowStartupRawDrawingOpen) {

@@ -97,14 +97,19 @@ fun VoiceSettingsDialog(
                         fontSize = EInkTheme.ModernDialog.titleFontSize,
                         color = EInkTheme.ModernDialog.titleColor
                     )
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Close",
+                    Box(
                         modifier = Modifier
-                            .size(EInkTheme.Global.iconSize)
+                            .size(EInkTheme.Global.touchTarget)
                             .noRippleClickable { onDismiss() },
-                        tint = EInkTheme.Colors.darkGray
-                    )
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Close",
+                            modifier = Modifier.size(EInkTheme.Global.iconSize),
+                            tint = EInkTheme.Colors.darkGray
+                        )
+                    }
                 }
 
                 // Explanatory header

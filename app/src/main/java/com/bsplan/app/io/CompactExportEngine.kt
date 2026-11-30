@@ -201,8 +201,7 @@ class CompactExportEngine(
         // One picture at a time
         val saved = ExportFiles.save(
             context, folderUri, "$baseFileName.pdf", "application/pdf", options.overwrite,
-            fallback = options.fallbackFolderUri,
-            finish = { file -> options.pdfTitle?.let { PdfTitle.set(file, it) } }
+            fallback = options.fallbackFolderUri
         ) { out ->
             val pdfDocument = PdfDocument()
             try {

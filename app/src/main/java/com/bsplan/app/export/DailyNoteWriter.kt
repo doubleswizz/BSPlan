@@ -27,22 +27,28 @@ object DailyNoteWriter {
     fun chooseFolder(context: Context, tree: Uri) {
         val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
         context.contentResolver.takePersistableUriPermission(tree, flags)
-        chosenFolder(context)?.takeIf { it != tree }?.let { old ->
+        val old = chosenFolder(context)
+        prefs(context).edit().putString(KEY_TREE, tree.toString()).apply()
+        if (old != null && old != tree && !stillUsedByExportFolders(context, old)) {
             runCatching { context.contentResolver.releasePersistableUriPermission(old, flags) }
         }
-        prefs(context).edit().putString(KEY_TREE, tree.toString()).apply()
     }
 
     fun useDefaultFolder(context: Context) {
-        chosenFolder(context)?.let { old ->
+        val old = chosenFolder(context)
+        prefs(context).edit().remove(KEY_TREE).apply()
+        if (old != null && !stillUsedByExportFolders(context, old)) {
             runCatching {
                 context.contentResolver.releasePersistableUriPermission(
                     old, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 )
             }
         }
-        prefs(context).edit().remove(KEY_TREE).apply()
     }
+
+    private fun stillUsedByExportFolders(context: Context, folder: Uri): Boolean =
+        folder == com.bsplan.app.io.ExportFolders.chosen(context, com.bsplan.app.io.ExportKind.PDF) ||
+            folder == com.bsplan.app.io.ExportFolders.chosen(context, com.bsplan.app.io.ExportKind.MARKDOWN)
 
     /** "Documents/BSPlan/Daily Notes" or the picked folder's name, for Settings. */
     fun folderLabel(context: Context): String {

@@ -45,8 +45,8 @@ class DriveAutoBackupWorker(
                     Result.success()
                 }
                 is DriveBackupService.UploadResult.Error -> {
-                    Log.w(TAG, "Automatic backup: upload failed (${upload.message})")
-                    Result.retry()
+                    Log.w(TAG, "Automatic backup: upload failed (retryable=${upload.retryable}, ${upload.message})")
+                    if (upload.retryable) Result.retry() else Result.failure()
                 }
             }
         } finally {
@@ -59,9 +59,21 @@ class DriveAutoBackupWorker(
         private const val TAG = "DriveAutoBackupWorker"
         private const val WORK_NAME = "drive_auto_backup"
         private const val CHECK_INTERVAL_HOURS = 6L
+        private const val MIGRATION_PREFS = "bsplan_wm_migrations"
+        private const val KEY_DRIVE_MIGRATED = "drive_worker_migrated_v81"
+
+        /** Keeps the periodic check enqueued when Drive backup is enabled, or cancels it when disabled. */
+        fun syncSchedule(context: Context, enabled: Boolean) {
+            if (enabled) schedule(context) else cancel(context)
+        }
+
+        fun cancel(context: Context) {
+            WorkManager.getInstance(context.applicationContext).cancelUniqueWork(WORK_NAME)
+        }
 
         /** Keeps the periodic check enqueued (safe to call on every app start). */
         fun schedule(context: Context) {
+            val app = context.applicationContext
             val request = PeriodicWorkRequestBuilder<DriveAutoBackupWorker>(CHECK_INTERVAL_HOURS, TimeUnit.HOURS)
                 .setConstraints(
                     Constraints.Builder()
@@ -70,11 +82,14 @@ class DriveAutoBackupWorker(
                         .build()
                 )
                 .build()
-            WorkManager.getInstance(context).enqueueUniquePeriodicWork(
-                WORK_NAME,
-                ExistingPeriodicWorkPolicy.KEEP,
-                request
-            )
+            // One-time UPDATE rewrites pre-v1.0.80 com.boox.day.* worker class names in WorkManager's DB
+            val prefs = app.getSharedPreferences(MIGRATION_PREFS, Context.MODE_PRIVATE)
+            val needsNamespaceUpdate = !prefs.getBoolean(KEY_DRIVE_MIGRATED, false)
+            val policy = if (needsNamespaceUpdate) ExistingPeriodicWorkPolicy.UPDATE else ExistingPeriodicWorkPolicy.KEEP
+            WorkManager.getInstance(app).enqueueUniquePeriodicWork(WORK_NAME, policy, request)
+            if (needsNamespaceUpdate) {
+                prefs.edit().putBoolean(KEY_DRIVE_MIGRATED, true).apply()
+            }
         }
     }
 }

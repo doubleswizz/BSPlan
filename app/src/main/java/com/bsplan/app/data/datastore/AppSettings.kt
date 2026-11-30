@@ -62,7 +62,7 @@ object GlobalAppSettings {
     val preloadedMemosPageId: String? get() = _preloadedMemosPageId.value
     val preloadedTasksPageId: String? get() = _preloadedTasksPageId.value
 
-    fun setPreloadedPageIds(date: String, memosPageId: String, tasksPageId: String) {
+    fun setPreloadedPageIds(date: String, memosPageId: String, tasksPageId: String? = null) {
         _preloadedDate.value = date
         _preloadedMemosPageId.value = memosPageId
         _preloadedTasksPageId.value = tasksPageId
@@ -197,6 +197,9 @@ data class AppSettings(
 
     /** A Markdown note for each day, written by itself (Oct 2026, export/DailyNotes). Off until turned on. */
     val dailyNotesEnabled: Boolean = false,
+
+    /** Read-only Tasks ContentProvider for other apps on this tablet. Off by default. */
+    val tasksFeedEnabled: Boolean = false,
 
     // What the sleep screen shows
     val sleepScreenContent: com.bsplan.app.sleepscreen.SleepScreenContent = com.bsplan.app.sleepscreen.SleepScreenContent(),

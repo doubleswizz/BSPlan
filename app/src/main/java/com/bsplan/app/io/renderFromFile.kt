@@ -21,6 +21,17 @@ import java.io.File
 private val log = TaggedLog("renderFromFile")
 
 /**
+ * Resolves a legacy `/booxdaydb/` path to `/bsplandb/` if the original file no longer exists
+ * after upgrading from v1.0.79 or earlier.
+ */
+fun resolveLegacyDbPath(path: String): String {
+    if (path.isEmpty() || !path.contains("/booxdaydb/")) return path
+    if (File(path).exists()) return path
+    val migrated = path.replace("/booxdaydb/", "/bsplandb/")
+    return if (File(migrated).exists()) migrated else path
+}
+
+/**
  * Converts a URI to a Bitmap using the provided [context] and [uri].
  * Robust implementation that handles large images by downsampling.
  *
@@ -30,23 +41,32 @@ private val log = TaggedLog("renderFromFile")
  */
 fun uriToBitmap(context: Context, uri: Uri): Bitmap? {
     return try {
+        val resolvedUri = if (uri.scheme == "file" && uri.path?.contains("/booxdaydb/") == true) {
+            val resolvedPath = resolveLegacyDbPath(uri.path!!)
+            if (resolvedPath != uri.path) Uri.fromFile(File(resolvedPath)) else uri
+        } else {
+            uri
+        }
         val resolver = context.contentResolver
 
         // 1. Decode bounds first to check size
-        var inputStream = resolver.openInputStream(uri)
         val options = BitmapFactory.Options().apply {
             inJustDecodeBounds = true
         }
-        BitmapFactory.decodeStream(inputStream, null, options)
-        inputStream?.close()
+        resolver.openInputStream(resolvedUri)?.use { inputStream ->
+            BitmapFactory.decodeStream(inputStream, null, options)
+        } ?: run {
+            Log.e(TAG, "uriToBitmap: Failed to open stream for $resolvedUri")
+            return null
+        }
 
         if (options.outWidth == -1 || options.outHeight == -1) {
-            Log.e(TAG, "uriToBitmap: Failed to decode bounds for $uri")
+            Log.e(TAG, "uriToBitmap: Failed to decode bounds for $resolvedUri")
             return null
         }
 
         // 2. Calculate inSampleSize to avoid OOM
-        // Max dimension: 2500px (enough for Tab Ultra C 2480px height)
+        // Max dimension: 2500px (enough for Note Air 3 C 2480px height)
         val maxDim = 2500
         options.inSampleSize = calculateInSampleSize(options, maxDim, maxDim)
         options.inJustDecodeBounds = false
@@ -56,12 +76,12 @@ fun uriToBitmap(context: Context, uri: Uri): Bitmap? {
         options.inPreferredConfig = Bitmap.Config.ARGB_8888
 
         // 3. Decode actual bitmap
-        inputStream = resolver.openInputStream(uri)
-        val bitmap = BitmapFactory.decodeStream(inputStream, null, options)
-        inputStream?.close()
+        val bitmap = resolver.openInputStream(resolvedUri)?.use { inputStream ->
+            BitmapFactory.decodeStream(inputStream, null, options)
+        }
 
         if (bitmap == null) {
-            Log.e(TAG, "uriToBitmap: BitmapFactory returned null for $uri")
+            Log.e(TAG, "uriToBitmap: BitmapFactory returned null for $resolvedUri")
         }
         bitmap
     } catch (e: SecurityException) {
@@ -93,35 +113,41 @@ private fun calculateInSampleSize(options: BitmapFactory.Options, reqWidth: Int,
 
 
 fun loadBackgroundBitmap(filePath: String, pageNumber: Int, scale: Float): Bitmap? {
-    // TODO: it's very slow, needs to be changed for better tool
     if (filePath.isEmpty()) return null
     ensureNotMainThread("loadBackgroundBitmap")
-    log.v("Reloading background, path: $filePath, scale: $scale")
-    val file = File(filePath)
+    val resolvedPath = resolveLegacyDbPath(filePath)
+    log.v("Reloading background, path: $resolvedPath, scale: $scale")
+    val file = File(resolvedPath)
     if (!file.exists()) {
-        log.v("getOrLoadBackground: File does not exist at path: $filePath")
+        log.v("getOrLoadBackground: File does not exist at path: $resolvedPath")
         return null
     }
     val timer = Timing("loadBackgroundBitmap")
-    if (!filePath.endsWith(".pdf", ignoreCase = true)) {
+    if (!resolvedPath.endsWith(".pdf", ignoreCase = true)) {
         try {
             timer.step("decode bitmap image")
-            val result = BitmapFactory.decodeFile(file.absolutePath)?.asImageBitmap()
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            val maxDim = (SCREEN_WIDTH * scale.coerceIn(1f, 2f)).toInt().coerceAtLeast(1860)
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                    calculateInSampleSize(bounds, maxDim, maxDim * 2)
+                } else 1
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val result = BitmapFactory.decodeFile(file.absolutePath, decodeOpts)
             if (result == null)
-                log.e("loadBackgroundBitmap: result is null, couldn't decode image, file name ends with ${filePath.takeLast(4)}")
+                log.e("loadBackgroundBitmap: result is null, couldn't decode image, file name ends with ${resolvedPath.takeLast(4)}")
             timer.end("loaded background")
-            return result?.asAndroidBitmap()
+            return result
         } catch (e: Exception) {
             Log.e(TAG, "getOrLoadBackground: Error loading background - ${e.message}", e)
+            return null
         }
     }
     val targetWidth = SCREEN_WIDTH * (scale.coerceAtMost(2f))
     timer.step("start android Pdf")
-    log.d("Rendering using ${if (GlobalAppSettings.current.muPdfRendering) "MuPdf" else "Android Pdf"}")
-    val newBitmap: Bitmap? = if (GlobalAppSettings.current.muPdfRendering)
-        renderPdfPageMuPdf(filePath, pageNumber, targetWidth.toInt(), resolutionModifier = 1.5f)
-    else
-        renderPdfPageAndroid(file, pageNumber, targetWidth.toInt(), resolutionModifier = 1.2f)
+    val newBitmap: Bitmap? = renderPdfPageAndroid(file, pageNumber, targetWidth.toInt(), resolutionModifier = 1.2f)
     timer.end("loaded background")
     return newBitmap
 }

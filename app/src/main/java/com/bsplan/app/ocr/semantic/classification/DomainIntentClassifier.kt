@@ -42,14 +42,37 @@ class DomainIntentClassifier(private val context: Context) {
 
         /** Maximum intents to return */
         private const val MAX_INTENTS = 4
+
+        private val TITLE_SPLIT_REGEX = Regex("[\\s,;:.!?-]+")
+        private val TOKENIZE_STRIP_REGEX = Regex("[^a-z0-9\\s'-]")
+        private val WHITESPACE_REGEX = Regex("\\s+")
+
+        private data class CompiledDomainPhrase(val domain: Domain, val regex: Regex, val weight: Float)
+        private data class CompiledIntentPhrase(val intent: Intent, val regex: Regex, val weight: Float)
+        private data class CompiledStructurePattern(
+            val type: String,
+            val regex: Regex,
+            val minMatches: Int,
+            val inferredIntent: Intent?,
+            val weight: Float
+        )
+        private data class CompiledPatterns(
+            val domainPhrases: List<CompiledDomainPhrase>,
+            val intentPhrases: List<CompiledIntentPhrase>,
+            val structurePatterns: List<CompiledStructurePattern>
+        )
+
+        // Pre-compiled regex cache keyed by resolved language so ~1,279 patterns compile once per process
+        private val compiledPatternsCache = java.util.concurrent.ConcurrentHashMap<String, CompiledPatterns>()
     }
 
     // Components
     private val dictionaryLoader = DictionaryLoader(context)
     private val userPriors = UserPriors(context)
 
-    // Cached dictionaries (loaded once per language)
+    // Cached dictionaries & compiled regex patterns (loaded once per language)
     private var dictionaries: LanguageDictionaries? = null
+    private var compiledPatterns: CompiledPatterns? = null
     private var currentLanguage: String? = null
 
     /**
@@ -87,7 +110,7 @@ class DomainIntentClassifier(private val context: Context) {
 
         // Extract title tokens for boosting (A3: Title-Weighted Scoring)
         val titleTokens = title?.lowercase()
-            ?.split(Regex("[\\s,;:.!?-]+"))
+            ?.split(TITLE_SPLIT_REGEX)
             ?.filter { it.length >= 3 }
             ?.toSet()
             ?: emptySet()
@@ -232,17 +255,58 @@ class DomainIntentClassifier(private val context: Context) {
 
     private fun ensureDictionariesLoaded(language: String) {
         if (dictionaries == null || currentLanguage != language) {
-            dictionaries = dictionaryLoader.loadDictionaries(language)
+            val loaded = dictionaryLoader.loadDictionaries(language)
+            dictionaries = loaded
+            compiledPatterns = compiledPatternsCache.computeIfAbsent(loaded.language) {
+                compilePatterns(loaded)
+            }
             currentLanguage = language
-            Log.d(TAG, "Loaded dictionaries for $language: ${dictionaries?.domains?.size} domains, ${dictionaries?.intents?.size} intents")
+            Log.d(TAG, "Loaded dictionaries for $language: ${loaded.domains.size} domains, ${loaded.intents.size} intents")
         }
+    }
+
+    private fun compilePatterns(loaded: LanguageDictionaries): CompiledPatterns {
+        val domainPhrases = mutableListOf<CompiledDomainPhrase>()
+        for ((domain, dict) in loaded.domains) {
+            for (phrase in dict.phrasePatterns) {
+                runCatching { Regex(phrase.pattern, RegexOption.IGNORE_CASE) }
+                    .onSuccess { domainPhrases.add(CompiledDomainPhrase(domain, it, phrase.weight)) }
+                    .onFailure { Log.w(TAG, "Invalid regex in ${domain.name}: ${phrase.pattern}") }
+            }
+        }
+        val intentPhrases = mutableListOf<CompiledIntentPhrase>()
+        for ((intent, dict) in loaded.intents) {
+            for (phrase in dict.phrasePatterns) {
+                runCatching { Regex(phrase.pattern, RegexOption.IGNORE_CASE) }
+                    .onSuccess { intentPhrases.add(CompiledIntentPhrase(intent, it, phrase.weight)) }
+                    .onFailure { Log.w(TAG, "Invalid regex in intent ${intent.name}: ${phrase.pattern}") }
+            }
+        }
+        val structurePatterns = mutableListOf<CompiledStructurePattern>()
+        val rawStructures = loaded.structurePatterns.patterns
+        for ((type, def) in rawStructures) {
+            runCatching { Regex(def.regex) }
+                .onSuccess { regex ->
+                    structurePatterns.add(
+                        CompiledStructurePattern(
+                            type = type,
+                            regex = regex,
+                            minMatches = def.minMatches,
+                            inferredIntent = def.inferredIntent?.let { Intent.fromString(it) },
+                            weight = def.weight
+                        )
+                    )
+                }
+                .onFailure { Log.w(TAG, "Invalid regex pattern for $type: ${it.message}") }
+        }
+        return CompiledPatterns(domainPhrases, intentPhrases, structurePatterns)
     }
 
     private fun tokenize(text: String): List<String> {
         return text
             .lowercase()
-            .replace(Regex("[^a-z0-9\\s'-]"), " ")
-            .split(Regex("\\s+"))
+            .replace(TOKENIZE_STRIP_REGEX, " ")
+            .split(WHITESPACE_REGEX)
             .filter { it.length >= 2 }
     }
 
@@ -256,81 +320,67 @@ class DomainIntentClassifier(private val context: Context) {
     private fun detectPhrasePatterns(text: String): Pair<List<PatternSignal>, List<IntentPhraseMatch>> {
         val domainSignals = mutableListOf<PatternSignal>()
         val intentMatches = mutableListOf<IntentPhraseMatch>()
-        val loadedDicts = dictionaries ?: return Pair(emptyList(), emptyList())
+        val compiled = compiledPatterns ?: return Pair(emptyList(), emptyList())
 
-        // Check Domain phrase patterns
-        for ((domain, dict) in loadedDicts.domains) {
-            for (phrase in dict.phrasePatterns) {
-                try {
-                    val regex = Regex(phrase.pattern, RegexOption.IGNORE_CASE)
-                    val matches = regex.findAll(text)
-                    val count = matches.count()
-                    
-                    if (count > 0) {
-                        domainSignals.add(
-                            PatternSignal(
-                                patternId = "PHRASE_${domain.name}",
-                                matches = count,
-                                domain = domain,
-                                weight = phrase.weight * count,
-                                sampleMatch = matches.first().value
-                            )
-                        )
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Invalid regex in ${domain.name}: ${phrase.pattern}")
-                }
+        // Single-pass sequence evaluation over pre-compiled domain phrase regexes
+        for (phrase in compiled.domainPhrases) {
+            var count = 0
+            var firstSample = ""
+            for (m in phrase.regex.findAll(text)) {
+                if (count == 0) firstSample = m.value
+                count++
+            }
+            if (count > 0) {
+                domainSignals.add(
+                    PatternSignal(
+                        patternId = "PHRASE_${phrase.domain.name}",
+                        matches = count,
+                        domain = phrase.domain,
+                        weight = phrase.weight * count,
+                        sampleMatch = firstSample
+                    )
+                )
             }
         }
 
-        // Check Intent phrase patterns
-        for ((intent, dict) in loadedDicts.intents) {
-            for (phrase in dict.phrasePatterns) {
-                try {
-                    val regex = Regex(phrase.pattern, RegexOption.IGNORE_CASE)
-                    val matches = regex.findAll(text)
-                    val count = matches.count()
-                    
-                    if (count > 0) {
-                        intentMatches.add(
-                            IntentPhraseMatch(
-                                intent = intent,
-                                weight = phrase.weight * count,
-                                count = count,
-                                sampleMatch = matches.first().value
-                            )
-                        )
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Invalid regex in intent ${intent.name}: ${phrase.pattern}")
-                }
+        // Single-pass sequence evaluation over pre-compiled intent phrase regexes
+        for (phrase in compiled.intentPhrases) {
+            var count = 0
+            var firstSample = ""
+            for (m in phrase.regex.findAll(text)) {
+                if (count == 0) firstSample = m.value
+                count++
+            }
+            if (count > 0) {
+                intentMatches.add(
+                    IntentPhraseMatch(
+                        intent = phrase.intent,
+                        weight = phrase.weight * count,
+                        count = count,
+                        sampleMatch = firstSample
+                    )
+                )
             }
         }
-        
+
         return Pair(domainSignals, intentMatches)
     }
 
     private fun detectStructureSignals(text: String): List<StructureSignal> {
         val signals = mutableListOf<StructureSignal>()
-        val patterns = dictionaries?.structurePatterns?.patterns ?: StructurePatternsData.DEFAULT.patterns
+        val patterns = compiledPatterns?.structurePatterns ?: return signals
 
-        for ((type, def) in patterns) {
-            try {
-                val regex = Regex(def.regex)
-                val matches = regex.findAll(text).count()
-
-                if (matches >= def.minMatches) {
-                    signals.add(
-                        StructureSignal(
-                            type = type,
-                            count = matches,
-                            inferredIntent = def.inferredIntent?.let { Intent.fromString(it) },
-                            weight = def.weight * matches
-                        )
+        for (def in patterns) {
+            val matches = def.regex.findAll(text).count()
+            if (matches >= def.minMatches) {
+                signals.add(
+                    StructureSignal(
+                        type = def.type,
+                        count = matches,
+                        inferredIntent = def.inferredIntent,
+                        weight = def.weight * matches
                     )
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Invalid regex pattern for $type: ${e.message}")
+                )
             }
         }
 

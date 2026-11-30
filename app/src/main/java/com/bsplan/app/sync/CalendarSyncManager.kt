@@ -3,9 +3,6 @@ package com.bsplan.app.sync
 import android.content.Context
 import com.bsplan.app.data.db.CalendarEvent
 import com.bsplan.app.data.db.CalendarEventRepository
-import com.bsplan.app.data.db.collectCoveredDayIds
-import com.bsplan.app.data.db.smartLinkFieldsChanged
-import com.bsplan.app.booxnotes.SmartLinkRefreshCoordinator
 import com.google.api.client.googleapis.extensions.android.gms.auth.GoogleAccountCredential
 import com.google.api.client.http.javanet.NetHttpTransport
 import com.google.api.client.json.gson.GsonFactory
@@ -108,16 +105,6 @@ class CalendarSyncManager(
         private const val APP_NAME = "BSPlan"
     }
 
-    private val smartLinkRefreshCoordinator by lazy {
-        SmartLinkRefreshCoordinator(context.applicationContext, eventRepository = eventRepository)
-    }
-
-    private suspend fun refreshSmartLinksForEvents(events: Collection<CalendarEvent>, reason: String) {
-        val affectedDates = collectCoveredDayIds(events)
-        if (affectedDates.isEmpty()) return
-        smartLinkRefreshCoordinator.refreshDates(affectedDates, reason)
-    }
-
     private fun logCalendarFetchSummary(fetchFailures: List<CalendarFetchFailure>, totalCalendars: Int) {
         val networkFailureCount = fetchFailures.count { it.errorType == SyncErrorType.NETWORK }
         if (networkFailureCount == 0) return
@@ -193,7 +180,8 @@ class CalendarSyncManager(
         accountId: String = "",
         accountEmail: String = "",
         providerId: String = "GOOGLE",
-        credential: GoogleAccountCredential? = null
+        credential: GoogleAccountCredential? = null,
+        selectedCalendarsOverride: Set<String>? = null
     ): SyncResult = withContext(Dispatchers.IO) {
         try {
             val service = getCalendarService(credential)
@@ -209,8 +197,8 @@ class CalendarSyncManager(
 
             Log.d(TAG, "Fetching events from $startDate to $endDate")
 
-            // Get list of selected calendars from preferences
-            val selectedCalendars = authManager.getSelectedCalendars()
+            // Prefer explicit per-account calendar selection so parallel Google syncs never clobber global prefs
+            val selectedCalendars = selectedCalendarsOverride ?: authManager.getSelectedCalendars()
 
             // Get all user's calendars if no selection made yet
             val calendarList = if (selectedCalendars.isEmpty()) {
@@ -274,52 +262,47 @@ class CalendarSyncManager(
             val existingEvents = eventRepository.getEventsInRange(
                 startDate.toString(),
                 endDate.toString()
-            ).filter { it.accountId == accountId }
+            ).filter { it.providerId == providerId && it.accountId == accountId }
             val successfulCalendarIds = calendarList.toSet() - fetchFailures.map { it.calendarId }.toSet()
 
             // Convert and store events
             var newEventsCount = 0
             var updatedEventsCount = 0
-            val changedEvents = mutableListOf<CalendarEvent>()
             val fetchedEventIds = mutableSetOf<String>()
 
             allEvents.forEach { (event, calendarInfo) ->
+                val remoteId = event.id
+                if (!remoteId.isNullOrBlank()) {
+                    // Record remote presence BEFORE local conversion/write so a conversion error or
+                    // unsupported timing never triggers deletion of cached rows.
+                    fetchedEventIds.add(remoteId)
+                }
                 try {
                     val calendarEvent = event.toCalendarEvent(calendarInfo, accountId, accountEmail, providerId)
                     if (calendarEvent != null) {
-                        val existingEvent = eventRepository.getEventById(event.id)
+                        val existingEvent = eventRepository.getEventById(calendarEvent.id)
                         eventRepository.cacheEvent(calendarEvent)
-                        fetchedEventIds.add(calendarEvent.id)
-                        // Re-link only days whose events really changed (old and new days of a moved event)
-                        if (smartLinkFieldsChanged(existingEvent, calendarEvent)) {
-                            if (existingEvent != null) {
-                                changedEvents.add(existingEvent)
-                            }
-                            changedEvents.add(calendarEvent)
-                        }
 
                         if (existingEvent != null) {
                             updatedEventsCount++
                         } else {
                             newEventsCount++
                         }
+                    } else {
+                        Log.w(TAG, "Skipping Google event with unsupported timing: id=$remoteId")
                     }
                 } catch (e: Exception) {
-                    Log.e(TAG, "Error converting event: ${event.id}", e)
+                    Log.e(TAG, "Error converting event: $remoteId", e)
                 }
             }
 
-            val missingEvents = existingEvents.filter { existing ->
-                existing.calendarId in successfulCalendarIds && existing.id !in fetchedEventIds
-            }
+            val missingEvents = selectMissingEvents(existingEvents, successfulCalendarIds, fetchedEventIds)
             if (missingEvents.isNotEmpty()) {
                 eventRepository.removeEvents(
                     eventIds = missingEvents.map { it.id },
                     reason = "legacy Google sync removed missing events"
                 )
             }
-
-            refreshSmartLinksForEvents(changedEvents, "legacy Google sync refreshed events")
 
             Log.d(TAG, "Sync complete: $newEventsCount new, $updatedEventsCount updated, ${missingEvents.size} removed")
 
@@ -454,7 +437,9 @@ class CalendarSyncManager(
      */
     suspend fun createEvent(
         data: NewEventData,
-        credential: GoogleAccountCredential? = null
+        credential: GoogleAccountCredential? = null,
+        accountId: String = "",
+        accountEmail: String = ""
     ): EventOperationResult<CalendarEvent> = withContext(Dispatchers.IO) {
         try {
             val service = getCalendarService(credential)
@@ -489,12 +474,13 @@ class CalendarSyncManager(
                     val startMillis = startDateTime.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
                     start = EventDateTime().setDateTime(DateTime(startMillis))
 
-                    // End time (default to 1 hour after start if not specified)
+                    // End time (default to 1 hour after start; roll overnight end times into next day)
                     val endDateTime = if (data.endTimeHour != null && data.endTimeMinute != null) {
-                        LocalDateTime.of(
+                        val candidate = LocalDateTime.of(
                             LocalDate.parse(data.date),
                             LocalTime.of(data.endTimeHour, data.endTimeMinute)
                         )
+                        if (!candidate.isAfter(startDateTime)) candidate.plusDays(1) else candidate
                     } else {
                         startDateTime.plusHours(1)
                     }
@@ -512,12 +498,14 @@ class CalendarSyncManager(
             val calendarEntry = service.calendarList().get(data.calendarId).execute()
             val calendarInfo = GoogleCalendarInfo.fromCalendarListEntry(calendarEntry)
 
-            // Convert to local entity and cache
-            val calendarEvent = createdEvent.toCalendarEvent(calendarInfo)
-                ?: return@withContext EventOperationResult.Error("Failed to parse created event")
+            // Convert to local entity and cache with account identity so filtered queries show it immediately
+            val calendarEvent = createdEvent.toCalendarEvent(
+                calendarInfo = calendarInfo,
+                accountId = accountId,
+                accountEmail = accountEmail
+            ) ?: return@withContext EventOperationResult.Error("Failed to parse created event")
 
             eventRepository.cacheEvent(calendarEvent)
-            refreshSmartLinksForEvents(listOf(calendarEvent), "legacy Google event created")
 
             Log.i(TAG, "Event created successfully: ${createdEvent.id}")
             EventOperationResult.Success(calendarEvent)
@@ -545,7 +533,9 @@ class CalendarSyncManager(
      */
     suspend fun updateEvent(
         data: UpdateEventData,
-        credential: GoogleAccountCredential? = null
+        credential: GoogleAccountCredential? = null,
+        accountId: String = "",
+        accountEmail: String = ""
     ): EventOperationResult<CalendarEvent> = withContext(Dispatchers.IO) {
         try {
             val service = getCalendarService(credential)
@@ -574,8 +564,19 @@ class CalendarSyncManager(
 
                 if (data.isAllDay) {
                     val startDate = LocalDate.parse(data.date)
+                    // Preserve multi-day span when editing an existing multi-day all-day event
+                    val spanDays = previousCachedEvent
+                        ?.takeIf { it.isAllDay }
+                        ?.let { prev ->
+                            runCatching {
+                                java.time.temporal.ChronoUnit.DAYS.between(
+                                    LocalDate.parse(prev.dayId),
+                                    LocalDate.parse(prev.endDayId.ifBlank { prev.dayId })
+                                ) + 1L
+                            }.getOrNull()?.coerceAtLeast(1L)
+                        } ?: 1L
                     start = EventDateTime().setDate(DateTime(startDate.toString()))
-                    end = EventDateTime().setDate(DateTime(startDate.plusDays(1).toString()))
+                    end = EventDateTime().setDate(DateTime(startDate.plusDays(spanDays).toString()))
                 } else {
                     val startDateTime = LocalDateTime.of(
                         LocalDate.parse(data.date),
@@ -585,10 +586,11 @@ class CalendarSyncManager(
                     start = EventDateTime().setDateTime(DateTime(startMillis))
 
                     val endDateTime = if (data.endTimeHour != null && data.endTimeMinute != null) {
-                        LocalDateTime.of(
+                        val candidate = LocalDateTime.of(
                             LocalDate.parse(data.date),
                             LocalTime.of(data.endTimeHour, data.endTimeMinute)
                         )
+                        if (!candidate.isAfter(startDateTime)) candidate.plusDays(1) else candidate
                     } else {
                         startDateTime.plusHours(1)
                     }
@@ -606,15 +608,16 @@ class CalendarSyncManager(
             val calendarEntry = service.calendarList().get(data.calendarId).execute()
             val calendarInfo = GoogleCalendarInfo.fromCalendarListEntry(calendarEntry)
 
-            // Update local cache
-            val calendarEvent = updatedEvent.toCalendarEvent(calendarInfo)
-                ?: return@withContext EventOperationResult.Error("Failed to parse updated event")
+            // Update local cache preserving account identity so filtered queries remain visible
+            val resolvedAccountId = accountId.ifBlank { previousCachedEvent?.accountId.orEmpty() }
+            val resolvedAccountEmail = accountEmail.ifBlank { previousCachedEvent?.accountEmail.orEmpty() }
+            val calendarEvent = updatedEvent.toCalendarEvent(
+                calendarInfo = calendarInfo,
+                accountId = resolvedAccountId,
+                accountEmail = resolvedAccountEmail
+            ) ?: return@withContext EventOperationResult.Error("Failed to parse updated event")
 
             eventRepository.cacheEvent(calendarEvent)
-            refreshSmartLinksForEvents(
-                listOfNotNull(previousCachedEvent, calendarEvent),
-                "legacy Google event updated"
-            )
 
             Log.i(TAG, "Event updated successfully: ${data.eventId}")
             EventOperationResult.Success(calendarEvent)
@@ -736,5 +739,13 @@ class CalendarSyncManager(
             colorHex = calendarInfo.backgroundColor,
             syncedAt = System.currentTimeMillis()
         )
+    }
+
+    internal fun selectMissingEvents(
+        existingEvents: List<CalendarEvent>,
+        successfulCalendarIds: Set<String>,
+        presentRemoteIds: Set<String>
+    ): List<CalendarEvent> = existingEvents.filter { existing ->
+        existing.calendarId in successfulCalendarIds && existing.id !in presentRemoteIds
     }
 }

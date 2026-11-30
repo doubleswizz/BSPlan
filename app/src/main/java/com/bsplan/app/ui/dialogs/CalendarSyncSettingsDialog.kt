@@ -476,11 +476,7 @@ private fun GoogleTabContent(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(EInkTheme.Global.spacing)
             ) {
-                CircularProgressIndicator(
-                    color = EInkTheme.Colors.primary,
-                    strokeWidth = 2.dp,
-                    modifier = Modifier.size(24.dp)
-                )
+                com.bsplan.app.ui.components.EinkLoadingDotsInline(color = EInkTheme.Colors.primary)
                 Text(
                     text = "Loading accounts...",
                     fontSize = EInkTheme.Typography.bodyMedium,

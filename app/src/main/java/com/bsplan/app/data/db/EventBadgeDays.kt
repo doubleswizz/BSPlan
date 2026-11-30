@@ -1,6 +1,7 @@
 package com.bsplan.app.data.db
 
 import com.bsplan.app.ui.state.CalendarSourceFilter
+import java.time.LocalDate
 import java.time.YearMonth
 
 /**
@@ -53,4 +54,19 @@ internal fun daysCoveredInMonth(spans: List<EventDaySpan>, yearMonth: String): S
             if (start <= end) addAll(expandCoveredDayIds(start, end))
         }
     }
+}
+
+internal fun expandCoveredDayIds(startDayId: String, endDayId: String): List<String> {
+    val start = try { LocalDate.parse(startDayId) } catch (_: Exception) { return emptyList() }
+    val end = try { LocalDate.parse(endDayId) } catch (_: Exception) { start }
+    if (end.isBefore(start)) return listOf(startDayId)
+    val days = mutableListOf<String>()
+    var cur = start
+    var safety = 0
+    while (!cur.isAfter(end) && safety < 400) {
+        days.add(cur.toString())
+        cur = cur.plusDays(1)
+        safety++
+    }
+    return days
 }

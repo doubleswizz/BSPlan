@@ -82,17 +82,22 @@ class LocalBackupService(private val context: Context) {
             val exportService = ExportService(context)
             when (val exportResult = exportService.createBackup()) {
                 is ExportService.ExportResult.Success -> {
-                    val bytesWritten = context.contentResolver.openOutputStream(uri)?.use { outputStream ->
-                        exportResult.backupFile.inputStream().use { it.copyTo(outputStream) }
-                    } ?: throw Exception("Failed to open output stream for URI")
+                    try {
+                        val bytesWritten = context.contentResolver.openOutputStream(uri)?.use { outputStream ->
+                            exportResult.backupFile.inputStream().use { it.copyTo(outputStream) }
+                        } ?: throw Exception("Failed to open output stream for URI")
 
-                    Log.i(TAG, "Backup saved successfully: $bytesWritten bytes")
+                        Log.i(TAG, "Backup saved successfully: $bytesWritten bytes")
 
-                    SaveResult.Success(
-                        fileName = uri.lastPathSegment ?: generateBackupFileName(),
-                        bytesWritten = bytesWritten,
-                        metadata = exportResult.metadata
-                    )
+                        SaveResult.Success(
+                            fileName = uri.lastPathSegment ?: generateBackupFileName(),
+                            bytesWritten = bytesWritten,
+                            metadata = exportResult.metadata
+                        )
+                    } finally {
+                        // Never leave an unreferenced multi-MB copy behind in internal storage
+                        exportResult.backupFile.delete()
+                    }
                 }
                 is ExportService.ExportResult.Error -> {
                     Log.e(TAG, "Export failed: ${exportResult.message}")

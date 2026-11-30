@@ -1,17 +1,10 @@
 package com.bsplan.app.ui.components
 
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
@@ -20,20 +13,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.unit.dp
 import com.bsplan.app.speech.VoiceInputState
-import kotlin.math.sin
+import kotlin.math.abs
+import kotlin.math.round
 
 /**
- * Canvas-based waveform visualization for voice input.
+ * Canvas-based waveform visualization for voice input, optimized for E-Ink displays.
  *
- * Design principles:
- * 1. Simple black lines on white - e-ink friendly
- * 2. Smooth interpolation - not jumpy
- * 3. Different animations for different states:
- *    - IDLE: Flat line
- *    - LISTENING: Subtle breathing animation
- *    - SPEAKING: Dynamic bars responding to RMS level
- *    - PROCESSING: Smooth wave animation (thinking)
- *    - ERROR: Static centered line
+ * Avoids 60 FPS continuous transitions (`rememberInfiniteTransition`) which cause severe
+ * ghosting and CPU/battery drain on E-Ink panels; draws crisp, opaque quantized bars that
+ * update only when RMS speech levels or voice input state actually change.
  */
 @Composable
 fun WaveformCanvas(
@@ -43,44 +31,30 @@ fun WaveformCanvas(
     barCount: Int = 24,
     barColor: Color = Color.Black
 ) {
-    // Store recent RMS values for smooth visualization
-    val bars = remember { mutableStateListOf<Float>().apply { repeat(barCount) { add(0f) } } }
+    // Store recent RMS values for discrete E-Ink bar display
+    val bars = remember(barCount) { mutableStateListOf<Float>().apply { repeat(barCount) { add(0f) } } }
 
-    // Animated progress for breathing/processing effects
-    val infiniteTransition = rememberInfiniteTransition(label = "waveform")
-    val animatedProgress by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(2000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "progress"
-    )
+    // Quantize RMS to 5 discrete levels (0.0, 0.25, 0.5, 0.75, 1.0) so E-Ink only redraws on meaningful volume changes
+    val quantizedRms = remember(rmsLevel) { (round(rmsLevel.coerceIn(0f, 1f) * 4f) / 4f) }
 
-    // Update bars when RMS changes (for speaking state)
-    LaunchedEffect(rmsLevel, state) {
+    LaunchedEffect(quantizedRms, state) {
         when (state) {
             is VoiceInputState.Speaking,
             is VoiceInputState.SilenceDetected -> {
-                // Shift bars left, add new RMS value on right
                 if (bars.isNotEmpty()) {
                     bars.removeAt(0)
-                    bars.add(rmsLevel)
+                    bars.add(quantizedRms)
                 }
             }
             is VoiceInputState.Listening -> {
-                // Gentle decay when waiting for speech
                 if (bars.isNotEmpty()) {
                     bars.removeAt(0)
-                    bars.add(rmsLevel * 0.3f) // Lower amplitude for listening
+                    bars.add((quantizedRms * 0.4f).coerceAtMost(0.4f))
                 }
             }
             else -> {
-                // For other states, gradually decay to zero
-                if (bars.isNotEmpty() && bars.any { it > 0.01f }) {
-                    bars.removeAt(0)
-                    bars.add(0f)
+                for (i in bars.indices) {
+                    if (bars[i] != 0f) bars[i] = 0f
                 }
             }
         }
@@ -93,16 +67,15 @@ fun WaveformCanvas(
     ) {
         val canvasWidth = size.width
         val canvasHeight = size.height
-        val centerY = canvasHeight / 2
+        val centerY = canvasHeight / 2f
         val barWidth = canvasWidth / barCount
         val barSpacing = barWidth * 0.3f
         val actualBarWidth = barWidth - barSpacing
 
         when (state) {
             is VoiceInputState.Idle -> {
-                // Flat line
                 drawLine(
-                    color = barColor.copy(alpha = 0.3f),
+                    color = Color(0xFF999999),
                     start = Offset(0f, centerY),
                     end = Offset(canvasWidth, centerY),
                     strokeWidth = 2f,
@@ -111,18 +84,13 @@ fun WaveformCanvas(
             }
 
             is VoiceInputState.Listening -> {
-                // Subtle breathing animation
-                bars.forEachIndexed { index, _ ->
-                    val phase = (index.toFloat() / barCount) * 2 * Math.PI.toFloat()
-                    val breathingAmplitude = (sin(animatedProgress * 2 * Math.PI.toFloat() + phase) + 1) / 2
-                    val barHeight = 4f + breathingAmplitude * 12f // Small breathing effect
-
-                    val x = index * barWidth + barWidth / 2
-
+                bars.forEachIndexed { index, level ->
+                    val barHeight = 6f + level * (canvasHeight * 0.45f)
+                    val x = index * barWidth + barWidth / 2f
                     drawLine(
-                        color = barColor.copy(alpha = 0.5f),
-                        start = Offset(x, centerY - barHeight / 2),
-                        end = Offset(x, centerY + barHeight / 2),
+                        color = Color(0xFF555555),
+                        start = Offset(x, centerY - barHeight / 2f),
+                        end = Offset(x, centerY + barHeight / 2f),
                         strokeWidth = actualBarWidth.coerceAtMost(4f),
                         cap = StrokeCap.Round
                     )
@@ -131,23 +99,15 @@ fun WaveformCanvas(
 
             is VoiceInputState.Speaking,
             is VoiceInputState.SilenceDetected -> {
-                // Dynamic bars responding to voice
+                val minHeight = 6f
+                val maxHeight = canvasHeight * 0.8f
                 bars.forEachIndexed { index, level ->
-                    // Add some variance for visual interest
-                    val variance = sin(index * 0.5f + animatedProgress * 6f) * 0.1f
-                    val adjustedLevel = (level + variance).coerceIn(0f, 1f)
-
-                    // Minimum bar height for visibility
-                    val minHeight = 4f
-                    val maxHeight = canvasHeight * 0.8f
-                    val barHeight = minHeight + adjustedLevel * (maxHeight - minHeight)
-
-                    val x = index * barWidth + barWidth / 2
-
+                    val barHeight = minHeight + level.coerceIn(0f, 1f) * (maxHeight - minHeight)
+                    val x = index * barWidth + barWidth / 2f
                     drawLine(
                         color = barColor,
-                        start = Offset(x, centerY - barHeight / 2),
-                        end = Offset(x, centerY + barHeight / 2),
+                        start = Offset(x, centerY - barHeight / 2f),
+                        end = Offset(x, centerY + barHeight / 2f),
                         strokeWidth = actualBarWidth.coerceAtMost(6f),
                         cap = StrokeCap.Round
                     )
@@ -156,20 +116,15 @@ fun WaveformCanvas(
 
             is VoiceInputState.Processing,
             is VoiceInputState.AutoComplete -> {
-                // Smooth wave animation (AI is thinking)
+                // Static crisp center-peaked bars (no 60fps animation on E-Ink)
                 bars.forEachIndexed { index, _ ->
-                    val phase = (index.toFloat() / barCount) * 2 * Math.PI.toFloat()
-                    val waveProgress = animatedProgress * 4 * Math.PI.toFloat()
-                    val waveAmplitude = (sin(waveProgress + phase) + 1) / 2
-
-                    val barHeight = 8f + waveAmplitude * 30f
-
-                    val x = index * barWidth + barWidth / 2
-
+                    val distFromCenter = abs(index - barCount / 2f) / (barCount / 2f)
+                    val barHeight = 10f + (1f - distFromCenter) * 26f
+                    val x = index * barWidth + barWidth / 2f
                     drawLine(
-                        color = barColor.copy(alpha = 0.7f),
-                        start = Offset(x, centerY - barHeight / 2),
-                        end = Offset(x, centerY + barHeight / 2),
+                        color = Color(0xFF333333),
+                        start = Offset(x, centerY - barHeight / 2f),
+                        end = Offset(x, centerY + barHeight / 2f),
                         strokeWidth = actualBarWidth.coerceAtMost(5f),
                         cap = StrokeCap.Round
                     )
@@ -177,17 +132,14 @@ fun WaveformCanvas(
             }
 
             is VoiceInputState.Paused -> {
-                // Paused indicator - static with middle dip
                 bars.forEachIndexed { index, _ ->
-                    val distFromCenter = kotlin.math.abs(index - barCount / 2f) / (barCount / 2f)
-                    val barHeight = 6f + (1f - distFromCenter) * 20f
-
-                    val x = index * barWidth + barWidth / 2
-
+                    val distFromCenter = abs(index - barCount / 2f) / (barCount / 2f)
+                    val barHeight = 6f + (1f - distFromCenter) * 18f
+                    val x = index * barWidth + barWidth / 2f
                     drawLine(
-                        color = barColor.copy(alpha = 0.4f),
-                        start = Offset(x, centerY - barHeight / 2),
-                        end = Offset(x, centerY + barHeight / 2),
+                        color = Color(0xFF777777),
+                        start = Offset(x, centerY - barHeight / 2f),
+                        end = Offset(x, centerY + barHeight / 2f),
                         strokeWidth = actualBarWidth.coerceAtMost(4f),
                         cap = StrokeCap.Round
                     )
@@ -195,7 +147,6 @@ fun WaveformCanvas(
             }
 
             is VoiceInputState.Error -> {
-                // Error state - X pattern or flat line
                 drawLine(
                     color = Color.DarkGray,
                     start = Offset(canvasWidth * 0.3f, centerY),
@@ -209,7 +160,7 @@ fun WaveformCanvas(
 }
 
 /**
- * Compact waveform for smaller spaces (e.g., button indicators).
+ * Compact E-Ink friendly waveform indicator for smaller spaces (no 60 FPS continuous animation).
  */
 @Composable
 fun WaveformIndicator(
@@ -218,41 +169,28 @@ fun WaveformIndicator(
     modifier: Modifier = Modifier,
     barColor: Color = Color.Black
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "indicator")
-    val animatedProgress by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "indicator_progress"
-    )
+    val quantizedRms = remember(rmsLevel) { (round(rmsLevel.coerceIn(0f, 1f) * 4f) / 4f) }
 
     Canvas(modifier = modifier.height(24.dp)) {
-        val centerY = size.height / 2
+        val centerY = size.height / 2f
         val barCount = 5
         val barWidth = size.width / barCount
         val spacing = barWidth * 0.2f
+        val profile = floatArrayOf(0.55f, 0.85f, 1.0f, 0.85f, 0.55f)
 
         repeat(barCount) { index ->
-            val phase = index * 0.5f
             val height = if (isActive) {
-                // Active: respond to RMS with animation
-                val variance = sin(animatedProgress * 2 * Math.PI.toFloat() + phase) * 0.2f
-                val level = (rmsLevel + variance).coerceIn(0.2f, 1f)
-                size.height * 0.3f + level * size.height * 0.5f
+                val level = (quantizedRms * profile[index]).coerceIn(0.2f, 1f)
+                size.height * 0.25f + level * size.height * 0.6f
             } else {
-                // Inactive: small static bars
                 size.height * 0.3f
             }
 
-            val x = index * barWidth + barWidth / 2
-
+            val x = index * barWidth + barWidth / 2f
             drawLine(
-                color = barColor.copy(alpha = if (isActive) 1f else 0.4f),
-                start = Offset(x, centerY - height / 2),
-                end = Offset(x, centerY + height / 2),
+                color = if (isActive) barColor else Color(0xFF888888),
+                start = Offset(x, centerY - height / 2f),
+                end = Offset(x, centerY + height / 2f),
                 strokeWidth = (barWidth - spacing).coerceAtMost(4f),
                 cap = StrokeCap.Round
             )

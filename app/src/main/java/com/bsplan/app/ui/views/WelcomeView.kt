@@ -555,5 +555,5 @@ private fun FeatureItem(
  * - < Android 11: WRITE_EXTERNAL_STORAGE is granted
  * - >= Android 11: MANAGE_EXTERNAL_STORAGE ("All files access") is granted
  */
-fun hasFilePermission(context: Context): Boolean = com.bsplan.app.booxnotes.BooxNotesAccess.has(context)
+fun hasFilePermission(@Suppress("UNUSED_PARAMETER") context: Context): Boolean = true
 

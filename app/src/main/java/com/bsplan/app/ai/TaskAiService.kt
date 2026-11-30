@@ -225,12 +225,45 @@ object TaskAiService {
         if (transcribedText.isBlank()) {
             return VoiceTaskResult.empty("No speech detected")
         }
-        val dateStr = currentDate.format(DateTimeFormatter.ISO_LOCAL_DATE)
-        val items = transcribedText.split(Regex("""\s*(?:,|;|\band\b|\bthen\b)\s*""", RegexOption.IGNORE_CASE))
-            .map { it.trim().replaceFirstChar { c -> c.uppercaseChar() } }
+        // Split on explicit list separators first; only split on "and" when both sides look like
+        // independent clauses (>= 2 words each) so phrases like "buy salt and pepper" stay intact.
+        val primaryClauses = transcribedText
+            .split(Regex("""\s*(?:,|;|\bthen\b|\band then\b)\s*""", RegexOption.IGNORE_CASE))
+            .map { it.trim() }
             .filter { it.isNotBlank() }
-        val parsed = if (items.isEmpty()) listOf(ParsedTask(transcribedText.trim(), dateStr, "medium"))
-        else items.map { ParsedTask(it, dateStr, "medium") }
+
+        val items = mutableListOf<String>()
+        for (clause in primaryClauses) {
+            val andParts = clause.split(Regex("""\s+\band\b\s+""", RegexOption.IGNORE_CASE))
+            if (andParts.size >= 2 && andParts.all { it.trim().split(multiWhitespaceRegex).size >= 2 }) {
+                items.addAll(andParts.map { it.trim() }.filter { it.isNotBlank() })
+            } else {
+                items.add(clause)
+            }
+        }
+
+        val effectiveItems = items.ifEmpty { listOf(transcribedText.trim()) }
+        val parsed = effectiveItems.map { rawItem ->
+            var text = rawItem
+            var taskDate = currentDate
+            when {
+                Regex("""\btomorrow\b""", RegexOption.IGNORE_CASE).containsMatchIn(text) -> {
+                    taskDate = currentDate.plusDays(1)
+                    text = text.replace(Regex("""\b(?:for\s+|by\s+|on\s+)?tomorrow\b""", RegexOption.IGNORE_CASE), " ")
+                }
+                Regex("""\btoday\b""", RegexOption.IGNORE_CASE).containsMatchIn(text) -> {
+                    taskDate = currentDate
+                    text = text.replace(Regex("""\b(?:for\s+|by\s+|on\s+)?today\b""", RegexOption.IGNORE_CASE), " ")
+                }
+            }
+            val cleaned = collapseWhitespace(text).trim(' ', '-', ',', '.').ifBlank { rawItem }
+                .replaceFirstChar { c -> c.uppercaseChar() }
+            ParsedTask(
+                text = cleaned,
+                date = taskDate.format(DateTimeFormatter.ISO_LOCAL_DATE),
+                priority = "medium"
+            )
+        }
         return VoiceTaskResult(
             tasks = parsed,
             confidence = 0.85f,
@@ -427,7 +460,7 @@ object TaskAiService {
         @Suppress("UNUSED_PARAMETER") task: Task,
         @Suppress("UNUSED_PARAMETER") existingTasks: List<Task>,
         @Suppress("UNUSED_PARAMETER") currentDate: LocalDate,
-        @Suppress("UNUSED_PARAMETER") scoredContext: com.bsplan.app.data.ai.ScoredContext
+        @Suppress("UNUSED_PARAMETER") scoredContext: com.bsplan.app.data.ai.ScoredContext? = null
     ): BreakdownResult {
         if (taskText.isBlank()) {
             return BreakdownResult(

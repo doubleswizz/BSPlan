@@ -91,10 +91,11 @@ class ExportService(
             Log.i(TAG, "Starting backup export...")
             val db = databaseProvider()
 
-            val metadata = db.withTransaction {
-                partFile.bufferedWriter(Charsets.UTF_8).use { out ->
-                    JsonWriter(out).use { writer -> writeBackup(db, writer) }
-                }
+            // Avoid Room's exclusive withTransaction write lock during multi-second JSON streaming
+            // so ink strokes and task edits on the UI never block on background exports (WAL mode
+            // already isolates each read query cleanly).
+            val metadata = partFile.bufferedWriter(Charsets.UTF_8).use { out ->
+                JsonWriter(out).use { writer -> writeBackup(db, writer) }
             }
             if (!partFile.renameTo(backupFile)) {
                 partFile.copyTo(backupFile, overwrite = true)
@@ -147,7 +148,7 @@ class ExportService(
         val attachments = writeSection(writer, "attachments", BackupAttachment.serializer(),
             db.attachmentDao().getAllAttachments().map { it.toBackup() })
         writeSection(writer, "localCalendars", BackupLocalCalendar.serializer(),
-            db.localCalendarDao().getAll().map { it.toBackup() })
+            db.localCalendarDao().getAllSync().map { it.toBackup() })
         // Events deleted on this device (waiting to be removed from the provider) are not backed up.
         val events = writeSection(writer, "localEvents", BackupLocalEvent.serializer(),
             db.localEventDao().getAllEvents()

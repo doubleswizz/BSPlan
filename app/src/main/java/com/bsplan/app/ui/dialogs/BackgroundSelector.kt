@@ -513,9 +513,7 @@ fun ShowImageOption(
     }
     Text("Choose ${imageType}Image", fontWeight = FontWeight.Bold)
 
-    val baseOptions = listOf(
-        Triple("iris", "Iris", painterResource(id = R.drawable.iris)),
-    )
+    val baseOptions = emptyList<Triple<String, String, Painter?>>()
 
     val folderName = currentBackgroundType.folderName
     val folder = File(ensureBackgroundsFolder(context), folderName)

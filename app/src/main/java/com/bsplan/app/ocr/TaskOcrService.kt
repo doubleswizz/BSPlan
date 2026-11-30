@@ -129,14 +129,15 @@ object TaskOcrService {
      * @param context Application context (will be converted to applicationContext)
      * @param scope CoroutineScope for background operations
      */
-    fun initialize(context: Context, scope: CoroutineScope) {
+    fun initialize(context: Context, @Suppress("UNUSED_PARAMETER") scope: CoroutineScope? = null) {
         if (isInitialized) return
 
         synchronized(this) {
             if (isInitialized) return
 
             this.context = context.applicationContext
-            this.scope = scope
+            // Process-lifetime scope so leaving a Composable never cancels Task OCR
+            this.scope = CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Default)
             isInitialized = true
 
             Log.i(TAG, "TaskOcrService initialized")
@@ -144,11 +145,12 @@ object TaskOcrService {
     }
 
     /**
-     * Check if the Digital Ink model is ready for recognition.
+     * Check if an on-device handwriting reader (BOOX MyScript or ML Kit model) is ready.
      *
-     * @return true if model is downloaded and ready
+     * @return true if ready for recognition
      */
     suspend fun ensureModelReady(): Boolean {
+        if (isInitialized && BooxHandwritingReader.isAvailable(context)) return true
         return DigitalInkModelManager.isModelReady()
     }
 

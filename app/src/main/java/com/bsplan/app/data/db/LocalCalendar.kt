@@ -67,6 +67,9 @@ interface LocalCalendarDao {
     @Query("SELECT * FROM local_calendars ORDER BY sortOrder ASC")
     suspend fun getAll(): List<LocalCalendar>
 
+    @Query("SELECT * FROM local_calendars ORDER BY sortOrder ASC")
+    fun getAllSync(): List<LocalCalendar>
+
     /**
      * Observe all calendars (reactive, for UI updates).
      */

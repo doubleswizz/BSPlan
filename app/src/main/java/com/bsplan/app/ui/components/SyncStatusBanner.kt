@@ -1,8 +1,5 @@
 package com.bsplan.app.ui.components
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -67,15 +64,10 @@ fun SyncStatusBanner(
         else -> null
     }
 
-    AnimatedVisibility(
-        visible = bannerState != null,
-        enter = expandVertically(),
-        exit = shrinkVertically(),
-        modifier = modifier
-    ) {
-        bannerState?.let { state ->
+    if (bannerState != null) {
+        Box(modifier = modifier) {
             SyncBannerContent(
-                state = state,
+                state = bannerState,
                 onRetryClick = onRetryClick,
                 onDismiss = onDismiss
             )

@@ -108,13 +108,9 @@ import com.bsplan.app.TAG
 import com.bsplan.app.BuildConfig
 import com.bsplan.app.data.AppRepository
 import com.bsplan.app.data.PageDataManager
-import com.bsplan.app.booxnotes.BooxNoteIndexer
 import com.bsplan.app.data.db.BooxNoteIndex
-import com.bsplan.app.booxnotes.BooxNotesIntegration
-import com.bsplan.app.ocr.semantic.SemanticGeniusService
 import com.bsplan.app.data.db.BooxNoteLink
 import com.bsplan.app.data.db.UnifiedOcrRepository
-import com.bsplan.app.ocr.UnifiedOcrIdleProcessor
 import com.bsplan.app.ocr.TaskOcrService
 import com.bsplan.app.ocr.TaskTextIndexer
 import com.bsplan.app.data.db.BooxNoteRepository
@@ -143,15 +139,11 @@ import com.bsplan.app.sync.MultiAccountSyncManager
 import com.bsplan.app.sync.MultiAccountSyncViewModel
 import com.bsplan.app.sync.CalendarSyncManager
 import com.bsplan.app.sync.GoogleAuthManager
-import com.bsplan.app.sync.outlook.OutlookAuthManager
-import com.bsplan.app.sync.outlook.OutlookCalendarService
 import com.bsplan.app.sync.provider.GoogleCalendarProvider
-import com.bsplan.app.sync.provider.OutlookCalendarProvider
 import com.bsplan.app.data.db.AppDatabase
 import com.bsplan.app.data.model.AccountType
 import com.bsplan.app.data.model.ProviderId
 import com.bsplan.app.ui.dialogs.AddEditEventDialog
-import com.bsplan.app.ui.dialogs.BooxNotesDialog
 import com.bsplan.app.ui.dialogs.CalendarSyncSettingsDialog
 import com.bsplan.app.ui.dialogs.AddCalendarDialog
 import com.bsplan.app.ui.dialogs.CalendarSettingsDialog
@@ -169,8 +161,7 @@ import com.bsplan.app.ui.dialogs.SyncSplashDialog
 import com.bsplan.app.ui.dialogs.VoiceEventDialog
 import com.bsplan.app.ui.dialogs.VoiceSettingsDialog
 import com.bsplan.app.ui.dialogs.WelcomePopup
-import com.bsplan.app.speech.TranscriptionService
-import com.bsplan.app.speech.AudioRecorder
+import com.bsplan.app.speech.VoiceInputService
 import com.bsplan.app.data.model.ParsedEventData
 import com.bsplan.app.editor.ui.VoiceToTaskDialog
 import com.bsplan.app.editor.ui.TaskPreviewDialog
@@ -287,30 +278,11 @@ fun MainScreen(
     val syncViewModel: CalendarSyncViewModel = viewModel()
     val eventsViewModel: EventsViewModel = viewModel()
 
-    // Multi-provider sync manager and ViewModel
-    val (multiAccountSyncManager, multiAccountSyncViewModel) = remember {
-        val db = AppDatabase.getDatabase(context)
-        val accountDao = db.connectedAccountDao()
-        val selectionDao = db.calendarSelectionDao()
-        val eventRepo = CalendarEventRepository(context)
-
-        // Auth managers
-        val googleAuthManager = GoogleAuthManager(context)
-        val outlookAuthManager = OutlookAuthManager(context)
-        val calendarSyncManager = CalendarSyncManager(context, googleAuthManager, eventRepo)
-        val outlookCalendarService = OutlookCalendarService(outlookAuthManager)
-
-        // Providers
-        val googleProvider = GoogleCalendarProvider(context, googleAuthManager, calendarSyncManager, accountDao, eventRepo)
-        val outlookProvider = OutlookCalendarProvider(context, outlookAuthManager, outlookCalendarService, accountDao)
-
-        // Multi-account sync manager
-        val syncManager = MultiAccountSyncManager(context, googleProvider, outlookProvider, accountDao, selectionDao, eventRepo)
-
-        // ViewModel
-        val viewModel = MultiAccountSyncViewModel(syncManager, googleAuthManager, outlookAuthManager)
-        syncManager to viewModel
-    }
+    // Multi-account sync ViewModel (properly lifecycle-scoped via ViewModelProvider.Factory using applicationContext)
+    val multiAccountSyncManager = remember { MultiAccountSyncManager.create(context.applicationContext) }
+    val multiAccountSyncViewModel: MultiAccountSyncViewModel = viewModel(
+        factory = remember { MultiAccountSyncViewModel.factory(context.applicationContext) }
+    )
 
     // Activity reference for Outlook MSAL sign-in
     val activity = context as? Activity
@@ -442,21 +414,13 @@ fun MainScreen(
     // Plan §13.4 (Oct 2026): one Flow per day — building them inline re-subscribed and
     // re-queried on every recomposition
     val dueFlowToday = java.time.LocalDate.now().toString()
-    val eventsPanelEventsCount by remember(selectedDate) {
-        eventsViewModel.getEventCountForDate(selectedDate)
-    }.collectAsState(initial = 0)
-    val eventsPanelDueCount by remember(selectedDate, dueFlowToday) {
-        eventsViewModel.getDueTaskCount(selectedDate)
-    }.collectAsState(initial = 0)
-
     // Repository for day-page mapping (use appRepository.dayPageRepository for shared cache)
-    val appRepository = remember { AppRepository(context) }
-    val booxNoteRepository = remember { BooxNoteRepository(context) }
-    val taskRepository = remember { TaskRepository(context) }
-    val booxNotesIntegration = remember { BooxNotesIntegration(context) }
-    val eventRepository = remember { CalendarEventRepository(context) }
-    val localCalendarRepository = remember { LocalCalendarRepository(context) }
-    val localEventRepository = remember { LocalEventRepository(context) }
+    val appRepository = remember { AppRepository(context.applicationContext) }
+    val booxNoteRepository = remember { BooxNoteRepository(context.applicationContext) }
+    val taskRepository = remember { TaskRepository(context.applicationContext) }
+    val eventRepository = remember { CalendarEventRepository(context.applicationContext) }
+    val localCalendarRepository = remember { LocalCalendarRepository(context.applicationContext) }
+    val localEventRepository = remember { LocalEventRepository(context.applicationContext) }
 
     // Boox Notes integration is disabled. Persist compatibility flag as false.
     LaunchedEffect(Unit) {
@@ -470,41 +434,16 @@ fun MainScreen(
         }
     }
 
-    // Pending sync count for toolbar indicator (local events waiting to sync to cloud)
-    val pendingSyncCount by localEventRepository.observePendingSyncCount().collectAsState(initial = 0)
     // Unified OCR repository for search (all content types)
-    val ocrRepository = remember { UnifiedOcrRepository(context) }
-    // Unified OCR idle processor - triggers OCR during foreground idle time
-    val ocrIdleProcessor = remember { UnifiedOcrIdleProcessor(context) }
-    val semanticGeniusService = remember { SemanticGeniusService(context) }
-    // Initialize TaskTextIndexer singleton - enables typed text indexing for Tasks
-    val taskTextIndexer = remember { TaskTextIndexer.getInstance(context, scope) }
+    val ocrRepository = remember { UnifiedOcrRepository(context.applicationContext) }
+    // Reuse app-scoped TaskTextIndexer singleton (never pass Compose scope)
+    val taskTextIndexer = remember { TaskTextIndexer.getInstance(context.applicationContext) }
 
     // Helper to mark a setup checklist item as complete (clears badge)
-    // Used by settings dialogs to clear their respective badges when user interacts
     val markSetupComplete: ((SetupChecklist) -> SetupChecklist) -> Unit = { update ->
         SetupChecklistStore.mark(context, update)
     }
 
-    // OCR startup fixes - crash recovery and bug fixes
-    LaunchedEffect(Unit) {
-        withContext(Dispatchers.IO) {
-            // Crash recovery - reset any pages stuck in IN_PROGRESS status from previous session
-            val recoveredCount = ocrRepository.recoverFromCrash()
-            if (recoveredCount > 0) {
-                Log.i(TAG, "OCR crash recovery: reset $recoveredCount stale pages")
-            }
-
-            // BUG FIX (Jan 2026): Reset firstIndexedAt for EMPTY pages so they can be
-            // properly counted as NEW when content is later added
-            ocrRepository.fixEmptyPagesFirstIndexedAt()
-
-            // Oct 2026: pages read while offline were quarantined for good; read them again
-            ocrRepository.releaseNetworkQuarantines()
-        }
-    }
-
-    val booxNoteIndexer = remember { BooxNoteIndexer(context, booxNotesIntegration, booxNoteRepository, eventRepository) }
     val cacheWarmupCoordinator = remember { CacheWarmupCoordinator(appRepository.dayPageRepository, localEventRepository, eventRepository, taskRepository, booxNoteRepository) }
 
     // Register memory pressure callback to clear repository caches during low memory
@@ -585,55 +524,7 @@ fun MainScreen(
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    // OCR IDLE PROCESSING
-    // Triggers OCR indexing during idle periods (user not touching screen for 5s)
-    // INSTANT ABORT: Any user interaction aborts processing immediately
-    // ═══════════════════════════════════════════════════════════════════════════
-    var lastUserActivityMs by remember { mutableStateOf(System.currentTimeMillis()) }
-    val ocrProcessingState by ocrIdleProcessor.processingState.collectAsState()
-
-    // Track user activity - reset on any interaction
-    val onUserActivity: () -> Unit = remember {
-        {
-            lastUserActivityMs = System.currentTimeMillis()
-            // Abort OCR immediately on any user interaction
-            if (ocrIdleProcessor.isProcessing()) {
-                ocrIdleProcessor.abortNow()
-            }
-        }
-    }
-
-    // Idle detection loop - checks every 2 seconds if user has been idle for 5+ seconds
-    // BATTERY FIX: Only runs when app is RESUMED and screen is interactive
-    // FIX: Uses repeatOnLifecycle to properly restart polling when lifecycle enters RESUMED
-    val ocrLifecycleOwner = LocalLifecycleOwner.current
-    val powerManager = remember { context.getSystemService(android.content.Context.POWER_SERVICE) as PowerManager }
-
-    LaunchedEffect(GlobalAppSettings.current.ocrSettings.enabled) {
-        if (!GlobalAppSettings.current.ocrSettings.enabled) {
-            return@LaunchedEffect
-        }
-
-        // repeatOnLifecycle automatically restarts when lifecycle enters RESUMED
-        // and cancels when lifecycle leaves RESUMED - no timing race possible
-        ocrLifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            while (true) {
-                kotlinx.coroutines.delay(2000L)  // Check every 2 seconds
-
-                // Skip if screen is off - prevent background battery drain
-                if (!powerManager.isInteractive) continue
-
-                // Pen strokes count as activity too (Oct 2026): lastUserActivityMs only sees taps on the
-                // calendar area, so a memo written with the pen alone waited out the 10-minute rest
-                val lastActivityMs = maxOf(lastUserActivityMs, DrawCanvas.lastStylusActivityMs)
-                val idleMs = System.currentTimeMillis() - lastActivityMs
-                if (idleMs >= UnifiedOcrIdleProcessor.DEFAULT_IDLE_THRESHOLD_MS && !ocrIdleProcessor.isProcessing()) {
-                    // User has been idle for 5+ seconds, try to process OCR
-                    ocrIdleProcessor.tryProcessIfIdle(lastActivityMs)
-                }
-            }
-        }
-    }
+    val onUserActivity: () -> Unit = remember { {} }
 
     // Tasks pagination and data for the selected date
     var currentTaskPageIndex by remember { mutableStateOf(0) }
@@ -938,18 +829,12 @@ fun MainScreen(
                 appRepository.taskRepository.getOrCreateTasksForPage(date, pageIndex).first
             }
             val planningDate = LocalDate.parse(date)
-            val scoredContext = IntelligenceEngine(context).getScoredContext(
-                feature = IntelligenceFeature.BREAK_DOWN_TASK,
-                tasks = tasksForContext,
-                referenceDate = planningDate,
-                referenceHour = resolveTaskAiReferenceHour(planningDate)
-            )
             val result = TaskAiService.breakDownTaskV3(
                 taskText = taskText,
                 task = task,
                 existingTasks = tasksForContext,
                 currentDate = planningDate,
-                scoredContext = scoredContext
+                scoredContext = null
             )
             taskBreakdownResult = result
             taskBreakdownProcessingState = if (result.error != null) {
@@ -971,17 +856,24 @@ fun MainScreen(
             }
             val targetDate = task?.dayDate ?: date
             val targetPageIndex = task?.taskPageIndex ?: 0
+            val parsedTarget = runCatching { LocalDate.parse(targetDate) }.getOrNull()
+            if (parsedTarget != null) {
+                viewingCalendar = Calendar.getInstance().apply {
+                    set(Calendar.DAY_OF_MONTH, 1)
+                    set(Calendar.YEAR, parsedTarget.year)
+                    set(Calendar.MONTH, parsedTarget.monthValue - 1)
+                    set(Calendar.DAY_OF_MONTH, parsedTarget.dayOfMonth)
+                }
+            }
             if (targetDate != selectedDate) {
                 pendingTaskPageNavigationIndex = targetPageIndex
-                pendingTaskCanvasForceRefresh = true
                 selectedDate = targetDate
             } else if (targetPageIndex != (currentTaskPageInfo?.currentIndex ?: 0)) {
                 loadTasksPage(targetDate, targetPageIndex)
-                if (currentEditorTab == EditorTab.Tasks) {
-                    DrawCanvas.forceUpdate.emit(null)
-                }
             }
-            tabManager.switchToTasks(targetDate, null)
+            tabManager.currentTab.value = EditorTab.Memos
+            com.bsplan.app.ui.calendar.PlannerNavigationState.mode =
+                com.bsplan.app.ui.calendar.PlannerViewMode.Day
             if (task != null) {
                 highlightedTaskId = task.id
                 delay(6_000)
@@ -1131,8 +1023,6 @@ fun MainScreen(
                 showAddEventDialog ||
                 (showEventDetailsDialog && selectedEventForDetails != null) ||
                 showAboutDialog ||
-                com.bsplan.app.ui.dialogs.BooxNotesPlaces.notesOpen ||
-                com.bsplan.app.ui.dialogs.BooxNotesPlaces.setupOpen ||
                 showVoiceEventDialog ||
                 showPreferencesDialog ||
                 showVoiceSettingsDialog ||
@@ -1170,12 +1060,12 @@ fun MainScreen(
     }
 
     LaunchedEffect(isMainScreenModalBlockingCanvas) {
-        DrawCanvas.mainScreenModalVisible.value = isMainScreenModalBlockingCanvas
+        DrawCanvas.setModalBlock("main_screen_modal", isMainScreenModalBlockingCanvas)
     }
 
     DisposableEffect(Unit) {
         onDispose {
-            DrawCanvas.mainScreenModalVisible.value = false
+            DrawCanvas.releaseModalBlock("main_screen_modal")
         }
     }
 
@@ -1341,8 +1231,19 @@ fun MainScreen(
                 appRepository.dayPageRepository.setOpenPageId(target.date, target.pageId)
                 appRepository.dayPageRepository.getPageCount(target.date).coerceAtLeast(1)
             }
+            val parsedTarget = runCatching { LocalDate.parse(target.date) }.getOrNull()
+            if (parsedTarget != null) {
+                viewingCalendar = Calendar.getInstance().apply {
+                    set(Calendar.DAY_OF_MONTH, 1)
+                    set(Calendar.YEAR, parsedTarget.year)
+                    set(Calendar.MONTH, parsedTarget.monthValue - 1)
+                    set(Calendar.DAY_OF_MONTH, parsedTarget.dayOfMonth)
+                }
+            }
             selectedDate = target.date
             memosPageCount = pageCount
+            com.bsplan.app.ui.calendar.PlannerNavigationState.mode =
+                com.bsplan.app.ui.calendar.PlannerViewMode.Day
             com.bsplan.app.meetings.MeetingNotes.showOnCanvas(tabManager, target.date, target.pageId)
         }
     }
@@ -1463,9 +1364,9 @@ fun MainScreen(
             Log.i(TAG, "PERF: Using pre-loaded tasks page ID: $preloadedTasksId")
         }
 
-        // Fast path: use in-memory tasks cache if available
+        // Fast path: use in-memory tasks cache if available (skip redundant DB re-query)
         val cachedTasks = appRepository.taskRepository.getCachedTasksForPage(selectedDate, initialTaskPageIndex)
-        if (cachedTasks != null) {
+        if (cachedTasks != null && !materializationResult.changed) {
             val (cachedTaskList, cachedPageInfo) = cachedTasks
             currentTasks = cachedTaskList
             currentTaskPageInfo = cachedPageInfo
@@ -1476,25 +1377,17 @@ fun MainScreen(
             isTasksPageLoading = false
         } else {
             isTasksPageLoading = true
-            val earlyTaskPageId = withContext(Dispatchers.IO) {
-                appRepository.taskRepository.getOrCreateTaskPageId(selectedDate, initialTaskPageIndex)
+            val startDb = System.currentTimeMillis()
+            val (tasks, pageInfo) = withContext(Dispatchers.IO) {
+                appRepository.taskRepository.getOrCreateTasksForPage(selectedDate, initialTaskPageIndex)
             }
-            if (earlyTaskPageId != null) {
-                currentTaskPageId = earlyTaskPageId
-            }
+            Log.i(TAG, "PERF: getOrCreateTasksForPage took ${System.currentTimeMillis() - startDb}ms")
+            currentTasks = tasks
+            currentTaskPageInfo = pageInfo
+            currentTaskPageIndex = pageInfo.currentIndex
+            currentTaskPageId = tasks.firstOrNull()?.pageId
+            isTasksPageLoading = false
         }
-
-        // Still fetch tasks list (needed for rendering) - but canvas can already mount
-        val startDb = System.currentTimeMillis()
-        val (tasks, pageInfo) = withContext(Dispatchers.IO) {
-            appRepository.taskRepository.getOrCreateTasksForPage(selectedDate, initialTaskPageIndex)
-        }
-        Log.i(TAG, "PERF: getOrCreateTasksForPage took ${System.currentTimeMillis() - startDb}ms")
-        currentTasks = tasks
-        currentTaskPageInfo = pageInfo
-        currentTaskPageIndex = pageInfo.currentIndex
-        currentTaskPageId = tasks.firstOrNull()?.pageId
-        isTasksPageLoading = false
         pendingTaskPageNavigationIndex = null
         if (pendingTaskCanvasForceRefresh) {
             // STROKE_CLEAR_FIX: Only emit forceUpdate when Tasks tab is active.
@@ -1610,6 +1503,8 @@ fun MainScreen(
                 if (day.year != viewingCalendar.get(Calendar.YEAR) || day.monthValue - 1 != viewingCalendar.get(Calendar.MONTH)) {
                     showCompactMonth(day.year, day.monthValue - 1)
                 }
+                com.bsplan.app.ui.calendar.PlannerNavigationState.mode =
+                    com.bsplan.app.ui.calendar.PlannerViewMode.Day
             }
             is com.bsplan.app.ui.MainScreenRequest.ShowEvent -> {
                 selectedEventForDetails = request.event
@@ -1646,6 +1541,8 @@ fun MainScreen(
         datesWithEvents = datesWithEvents,
         datesWithTasks = datesWithTasks,
         loadEventsForDay = eventsViewModel::shownEventsForDay,
+        loadEventsForRange = eventsViewModel::shownEventsForDateRange,
+        eventsRevisionFlow = eventsViewModel.dataRevision,
         onEnsureMemosTab = { tabManager.currentTab.value = EditorTab.Memos },
         syncRevision = multiAccountUiState.syncRevision,
         onMonthYearSelected = { newYear, newMonth ->
@@ -1655,12 +1552,17 @@ fun MainScreen(
                 set(Calendar.YEAR, newYear)
                 set(Calendar.MONTH, newMonth)
             }
-            selectedDate = String.format(
-                java.util.Locale.getDefault(),
-                "%04d-%02d-01",
-                newYear,
-                newMonth + 1
-            )
+            val nowCal = Calendar.getInstance()
+            selectedDate = if (newYear == nowCal.get(Calendar.YEAR) && newMonth == nowCal.get(Calendar.MONTH)) {
+                today
+            } else {
+                String.format(
+                    java.util.Locale.US,
+                    "%04d-%02d-01",
+                    newYear,
+                    newMonth + 1
+                )
+            }
         }
     )
     com.bsplan.app.ui.calendar.DayPlannerEffects(
@@ -1679,8 +1581,17 @@ fun MainScreen(
                 selectedMonth = currentMonth,
                 onMonthSelected = { monthIndex ->
                     DrawCanvas.flushUIUpdates()
-                    viewingCalendar = (viewingCalendar.clone() as Calendar).apply {
+                    val updatedCal = (viewingCalendar.clone() as Calendar).apply {
+                        set(Calendar.DAY_OF_MONTH, 1)
                         set(Calendar.MONTH, monthIndex)
+                    }
+                    viewingCalendar = updatedCal
+                    val targetYear = updatedCal.get(Calendar.YEAR)
+                    val nowCal = Calendar.getInstance()
+                    selectedDate = if (targetYear == nowCal.get(Calendar.YEAR) && monthIndex == nowCal.get(Calendar.MONTH)) {
+                        today
+                    } else {
+                        String.format(java.util.Locale.US, "%04d-%02d-01", targetYear, monthIndex + 1)
                     }
                     com.bsplan.app.ui.calendar.PlannerNavigationState.mode =
                         com.bsplan.app.ui.calendar.PlannerViewMode.Month
@@ -1812,9 +1723,7 @@ fun MainScreen(
                     onDataBackup = {
                         showDataBackupDialog = true
                     },
-                    onBooxNotesSettings = {
-                        com.bsplan.app.ui.dialogs.BooxNotesPlaces.setupOpen = true
-                    },
+                    onBooxNotesSettings = {},
                     onAbout = {
                         showAboutDialog = true
                     },
@@ -1837,7 +1746,7 @@ fun MainScreen(
                     lastSyncTime = lastSyncTime,
                     // Sync status indicators
                     isSignedIn = isSignedIn || hasAnyExternalAccount,
-                    pendingSyncCount = pendingSyncCount, // Local events pending sync to cloud
+                    pendingSyncCount = 0,
                     hasSyncError = lastSyncMessage?.contains("failed", ignoreCase = true) == true ||
                                    lastSyncMessage?.contains("error", ignoreCase = true) == true ||
                                    lastSyncMessage?.contains("offline", ignoreCase = true) == true ||
@@ -1866,9 +1775,9 @@ fun MainScreen(
                             datesWithTasks = datesWithTasks
                         ),
                         firstDayOfWeekSetting = firstDayOfWeek,
-                        eventsCount = eventsPanelEventsCount,
+                        eventsCount = 0,
                         eventsPreview = compactEventsPreview,
-                        dueCount = eventsPanelDueCount,
+                        dueCount = 0,
                         duePreview = compactDuePreview,
                         onDateSelected = { date ->
                             if (date != selectedDate) {
@@ -1991,8 +1900,8 @@ fun MainScreen(
                                 EventsPanelTabs(
                                     selectedTab = selectedEventsTab,
                                     onTabSelected = { selectedEventsTab = it },
-                                    eventsCount = eventsPanelEventsCount,  // Already an Int from count flow
-                                    dueCount = eventsPanelDueCount
+                                    eventsCount = 0,
+                                    dueCount = 0
                                 )
                                 // Right side: Filter icons (when connected accounts AND Events tab) OR Date label
                                 val showFilterIconsCollapsed = hasAnyExternalAccount && selectedEventsTab == "events"
@@ -2038,7 +1947,6 @@ fun MainScreen(
                                 selectedDate = selectedDate,
                                 eventsViewModel = eventsViewModel,
                                 booxNoteRepository = booxNoteRepository,
-                                booxNotesIntegration = booxNotesIntegration,
                                 showHeader = false,
                                 onToggleExpanded = { isEventsExpanded = true },
                                 onEventClick = { event ->
@@ -2085,14 +1993,34 @@ fun MainScreen(
                     selectedDate = selectedDate,
                     onPreviousMonth = {
                         DrawCanvas.flushUIUpdates()
-                        viewingCalendar = (viewingCalendar.clone() as Calendar).apply {
+                        val updatedCal = (viewingCalendar.clone() as Calendar).apply {
+                            set(Calendar.DAY_OF_MONTH, 1)
                             add(Calendar.MONTH, -1)
+                        }
+                        viewingCalendar = updatedCal
+                        val targetYear = updatedCal.get(Calendar.YEAR)
+                        val targetMonth = updatedCal.get(Calendar.MONTH)
+                        val nowCal = Calendar.getInstance()
+                        selectedDate = if (targetYear == nowCal.get(Calendar.YEAR) && targetMonth == nowCal.get(Calendar.MONTH)) {
+                            today
+                        } else {
+                            String.format(java.util.Locale.US, "%04d-%02d-01", targetYear, targetMonth + 1)
                         }
                     },
                     onNextMonth = {
                         DrawCanvas.flushUIUpdates()
-                        viewingCalendar = (viewingCalendar.clone() as Calendar).apply {
+                        val updatedCal = (viewingCalendar.clone() as Calendar).apply {
+                            set(Calendar.DAY_OF_MONTH, 1)
                             add(Calendar.MONTH, 1)
+                        }
+                        viewingCalendar = updatedCal
+                        val targetYear = updatedCal.get(Calendar.YEAR)
+                        val targetMonth = updatedCal.get(Calendar.MONTH)
+                        val nowCal = Calendar.getInstance()
+                        selectedDate = if (targetYear == nowCal.get(Calendar.YEAR) && targetMonth == nowCal.get(Calendar.MONTH)) {
+                            today
+                        } else {
+                            String.format(java.util.Locale.US, "%04d-%02d-01", targetYear, targetMonth + 1)
                         }
                     },
                     onPreviousDay = {
@@ -2100,6 +2028,7 @@ fun MainScreen(
                         val prev = LocalDate.parse(selectedDate).minusDays(1)
                         selectedDate = prev.toString()
                         viewingCalendar = Calendar.getInstance().apply {
+                            set(Calendar.DAY_OF_MONTH, 1)
                             set(Calendar.YEAR, prev.year)
                             set(Calendar.MONTH, prev.monthValue - 1)
                             set(Calendar.DAY_OF_MONTH, prev.dayOfMonth)
@@ -2110,6 +2039,7 @@ fun MainScreen(
                         val next = LocalDate.parse(selectedDate).plusDays(1)
                         selectedDate = next.toString()
                         viewingCalendar = Calendar.getInstance().apply {
+                            set(Calendar.DAY_OF_MONTH, 1)
                             set(Calendar.YEAR, next.year)
                             set(Calendar.MONTH, next.monthValue - 1)
                             set(Calendar.DAY_OF_MONTH, next.dayOfMonth)
@@ -2122,9 +2052,13 @@ fun MainScreen(
                     onPreferences = { showPreferencesDialog = true },
                     onCalendarSettings = { showCalendarSettingsDialog = true },
                     onCalendarAccounts = { showMultiProviderSyncDialog = true },
+                    attention = com.bsplan.app.ui.attention.rememberSettingsAttention(
+                        accountsToReconnect = multiAccountUiState.allAccounts.count { it.needsReauth }
+                    ),
+                    isStandaloneMode = syncModeSetting == AppSettings.SyncMode.STANDALONE,
                     onVoiceSettings = { showVoiceSettingsDialog = true },
                     onDataBackup = { showDataBackupDialog = true },
-                    onBooxNotesSettings = { com.bsplan.app.ui.dialogs.BooxNotesPlaces.setupOpen = true },
+                    onBooxNotesSettings = {},
                     onAbout = { showAboutDialog = true }
                 )
                 // Full screen: the selected day above the toolbar (the calendar header is hidden)
@@ -2573,7 +2507,6 @@ fun MainScreen(
                         selectedDate = selectedDate,
                         eventsViewModel = eventsViewModel,
                         booxNoteRepository = booxNoteRepository,
-                        booxNotesIntegration = booxNotesIntegration,
                         onEventClick = { event ->
                             selectedEventForDetails = event
                             showEventDetailsDialog = true
@@ -2676,7 +2609,6 @@ fun MainScreen(
                     selectedDate = compactEventsListDate,
                     eventsViewModel = eventsViewModel,
                     booxNoteRepository = booxNoteRepository,
-                    booxNotesIntegration = booxNotesIntegration,
                     onEventClick = { event ->
                         selectedEventForDetails = event
                         showEventDetailsDialog = true
@@ -2961,11 +2893,13 @@ fun MainScreen(
             )
         }
 
-        // Voice-to-Text Settings Dialog (Dec 2025 TranscriptionService)
+        // Voice-to-Text Settings Dialog
         if (showVoiceSettingsDialog) {
-            val transcriptionService = remember { TranscriptionService(context, AudioRecorder(context)) }
+            val hasSpeechService = remember(context) {
+                VoiceInputService.hasGoogleSearchApp(context) || VoiceInputService.isAvailable(context)
+            }
             VoiceSettingsDialog(
-                hasGoogleSearchApp = transcriptionService.isSpeechRecognitionAvailable(),
+                hasGoogleSearchApp = hasSpeechService,
                 currentMode = GlobalAppSettings.current.voiceTextMode,
                 onSelectMode = { mode ->
                     val newSettings = GlobalAppSettings.current.copy(voiceTextMode = mode)
@@ -2973,7 +2907,6 @@ fun MainScreen(
                     showVoiceSettingsDialog = false
                 },
                 onInstallGoogleSearch = {
-                    // Dialog handles Play Store opening, just close our dialog
                     showVoiceSettingsDialog = false
                 },
                 onDismiss = { showVoiceSettingsDialog = false }
@@ -2986,11 +2919,25 @@ fun MainScreen(
                 onDismiss = { showDataBackupDialog = false },
                 onClearSyncedDataOnly = {
                     showDataBackupDialog = false
-                    syncViewModel.clearSyncedData(performFreshSync = false)
+                    scope.launch(Dispatchers.IO) {
+                        eventRepository.clearCache()
+                        localEventRepository.deleteAllSyncedEvents()
+                        eventsViewModel.invalidateEventsFlowCache()
+                        withContext(Dispatchers.Main) {
+                            syncViewModel.clearSyncedData(performFreshSync = false)
+                        }
+                    }
                 },
                 onClearSyncedDataAndResync = {
                     showDataBackupDialog = false
-                    syncViewModel.clearSyncedData(performFreshSync = true)
+                    scope.launch(Dispatchers.IO) {
+                        eventRepository.clearCache()
+                        localEventRepository.deleteAllSyncedEvents()
+                        eventsViewModel.invalidateEventsFlowCache()
+                        withContext(Dispatchers.Main) {
+                            multiAccountSyncViewModel.syncAllAccounts(clearCache = true)
+                        }
+                    }
                 },
                 onWipeAllData = {
                     showDataBackupDialog = false
@@ -3026,9 +2973,7 @@ fun MainScreen(
                     showSearchDialog = false
                     goToTask(taskId, date)
                 },
-                onOpenBooxNote = { uniqueId ->
-                    // Opens the note here first; its Open in Notes App button leaves BSPlan
-                    com.bsplan.app.ui.dialogs.BooxNotesPlaces.openNote(uniqueId)
+                onOpenBooxNote = { _ ->
                     showSearchDialog = false
                 },
                 onDismiss = { showSearchDialog = false }
@@ -3066,44 +3011,6 @@ fun MainScreen(
 
 
 
-
-        // Handwriting Search
-        if (com.bsplan.app.ui.dialogs.BooxNotesPlaces.setupOpen) {
-            com.bsplan.app.ui.dialogs.BooxNotesSettingsDialog(
-                onDismiss = { com.bsplan.app.ui.dialogs.BooxNotesPlaces.setupOpen = false },
-                booxNoteRepository = booxNoteRepository,
-                eventRepository = eventRepository,
-                onScanNeeded = null,
-                onOpenCalendarAccounts = { showMultiProviderSyncDialog = true },
-                onIndexNow = {
-                    scope.launch {
-                        ocrIdleProcessor.processNow()
-                    }
-                },
-                onClearIndex = {
-                    scope.launch(Dispatchers.IO) {
-                        // Clear all unified OCR data
-                        ocrRepository.clearAll()
-                        // Also clear the scheduler queue
-                        val scheduler = com.bsplan.app.ocr.UnifiedOcrScheduler(context)
-                        scheduler.clearQueue()
-                        // Reset quota counters so cleared pages can be re-indexed
-                        val quotaManager = com.bsplan.app.ocr.OcrQuotaManager(context)
-                        quotaManager.resetQuotaAfterClear()
-                    }
-                },
-                onOcrSettingsChanged = { newOcrSettings ->
-                    // Persist OCR settings changes to database
-                    val newSettings = GlobalAppSettings.current.copy(ocrSettings = newOcrSettings)
-                    GlobalAppSettings.update(newSettings)
-                    scope.launch(Dispatchers.IO) {
-                        appRepository.kvProxy.setAppSettings(newSettings)
-                    }
-                },
-                ocrProcessingState = ocrProcessingState,
-                ocrRepository = ocrRepository
-            )
-        }
 
         // Tasks Bulk Actions: Consolidated dialog with scope selection
         activeTaskOperation?.let { operation ->
@@ -3850,24 +3757,12 @@ fun MainScreen(
                             currentTaskPageInfo = pageInfo
                         }
 
-                        // Now proceed with AI breakdown using Intelligence Engine V3
-                        // Get scored context with ComplexityScorer signals
-                        val planningDate = LocalDate.parse(selectedDate)
-                        val referenceHour = resolveTaskAiReferenceHour(planningDate)
-                        val intelligenceEngine = IntelligenceEngine(context)
-                        val scoredContext = intelligenceEngine.getScoredContext(
-                            feature = IntelligenceFeature.BREAK_DOWN_TASK,
-                            tasks = currentTasks,
-                            referenceDate = planningDate,
-                            referenceHour = referenceHour
-                        )
-
                         val result = TaskAiService.breakDownTaskV3(
                             taskText = taskForBreakdown.displayText,
                             task = taskForBreakdown.task,
                             existingTasks = currentTasks,
                             currentDate = LocalDate.parse(selectedDate),
-                            scoredContext = scoredContext
+                            scoredContext = null
                         )
                         taskBreakdownResult = result
                         taskBreakdownProcessingState = if (result.error != null) {
@@ -4253,18 +4148,11 @@ fun MainScreen(
                     }
                 } else null,
                 isLoading = operationInProgress,
-                // Boox Notes linked to this event
-                linkedBooxNotes = linkedBooxNotesForEvent,
-                onBooxNoteClick = { note ->
-                    // Direct launch: Open Boox Notes app with this note
-                    booxNotesIntegration.openNote(note.uniqueId, note.nameInBoox)
-                },
-                onViewBooxNote = { note -> com.bsplan.app.ui.dialogs.BooxNotesPlaces.openNote(note.uniqueId) },
-                onLinkANote = { selectedEventForDetails?.let { com.bsplan.app.ui.dialogs.BooxNotesPlaces.openLinkANote(it) } },
-                onCreateBooxNote = {
-                    // Launch Boox Notes app to create a new note
-                    booxNotesIntegration.createQuickNote()
-                },
+                linkedBooxNotes = emptyList(),
+                onBooxNoteClick = null,
+                onViewBooxNote = null,
+                onLinkANote = null,
+                onCreateBooxNote = null,
                 // Sync mode and status display
                 syncMode = syncModeSetting,
                 isSignedIn = isSignedIn,
@@ -4288,16 +4176,8 @@ fun MainScreen(
                 data = quickViewData!!,
                 onNavigateToEvents = { openQuickViewList("events") },
                 onNavigateToTasksDue = { openQuickViewList("due") },
-                onOpenBooxNote = { uniqueId, title ->
-                    // Open the note in Boox Notes app, with its own name
-                    booxNotesIntegration.openNote(uniqueId, title)
-                    showDayQuickView = false
-                },
-                onLinkBooxNote = { noteId, noteDate ->
-                    // That note, without moving the day selected in the app
-                    com.bsplan.app.ui.dialogs.BooxNotesPlaces.openNote(noteId, noteDate)
-                    showDayQuickView = false
-                },
+                onOpenBooxNote = { _, _ -> showDayQuickView = false },
+                onLinkBooxNote = { _, _ -> showDayQuickView = false },
                 onDismiss = {
                     showDayQuickView = false
                 }
@@ -5288,7 +5168,6 @@ private fun EventsGrid(
     selectedDate: String,
     eventsViewModel: EventsViewModel,
     booxNoteRepository: BooxNoteRepository,
-    booxNotesIntegration: BooxNotesIntegration,
     showHeader: Boolean = true,
     onToggleExpanded: (() -> Unit)? = null,
     onEventClick: (CalendarEvent) -> Unit,
@@ -5518,8 +5397,7 @@ private fun EventsGrid(
                                                 notesPopupEventId = event.id
                                                 notesPopupY = yPos
                                             } else {
-                                                // Single note: the Note place, which has Open in Notes App
-                                                com.bsplan.app.ui.dialogs.BooxNotesPlaces.openNote(noteId)
+                                                // Boox Notes removed
                                             }
                                         }
                                     },
@@ -5774,8 +5652,7 @@ private fun EventsGrid(
             EventNotesPopup(
                 eventTitle = notesPopupEventTitle ?: "Notes",
                 notes = notesPopupNotes,
-                onNoteClick = { note ->
-                    com.bsplan.app.ui.dialogs.BooxNotesPlaces.openNote(note.uniqueId)
+                onNoteClick = { _ ->
                     notesPopupEventId = null
                 },
                 onClose = { notesPopupEventId = null }
@@ -5882,7 +5759,6 @@ private fun ExpandedEventsList(
     selectedDate: String,
     eventsViewModel: EventsViewModel,
     booxNoteRepository: BooxNoteRepository,
-    booxNotesIntegration: BooxNotesIntegration,
     onEventClick: (CalendarEvent) -> Unit,
     onClose: () -> Unit,
     isPinned: Boolean,
@@ -6062,8 +5938,7 @@ private fun ExpandedEventsList(
                                                 notesPopupEventId = event.id
                                                 notesPopupY = yPos
                                             } else {
-                                                // Single note: the Note place, which has Open in Notes App
-                                                com.bsplan.app.ui.dialogs.BooxNotesPlaces.openNote(noteId)
+                                                // Boox Notes removed
                                             }
                                         }
                                     },
@@ -6211,8 +6086,7 @@ private fun ExpandedEventsList(
             EventNotesPopup(
                 eventTitle = notesPopupEventTitle ?: "Notes",
                 notes = notesPopupNotes,
-                onNoteClick = { note ->
-                    com.bsplan.app.ui.dialogs.BooxNotesPlaces.openNote(note.uniqueId)
+                onNoteClick = { _ ->
                     notesPopupEventId = null
                 },
                 onClose = { notesPopupEventId = null }
@@ -6426,17 +6300,11 @@ private fun EventItem(
                     )
                 }
 
-                // Provider source icon (Google Calendar, Outlook or the CalDAV mark)
-                if (showProviderBadge && event.hasAccountInfo && event.isCalDavEvent) {
-                    com.bsplan.app.ui.components.CalDavMark(16.dp)
-                } else if (showProviderBadge && event.hasAccountInfo) {
+                // Provider source icon (Google Calendar)
+                if (showProviderBadge && event.hasAccountInfo) {
                     Icon(
-                        painter = androidx.compose.ui.res.painterResource(
-                            if (event.isGoogleEvent) R.drawable.ic_google_calendar
-                            else if (event.isOutlookEvent) R.drawable.ic_outlook
-                            else R.drawable.ic_google_calendar // fallback
-                        ),
-                        contentDescription = if (event.isGoogleEvent) "Google Calendar" else "Outlook",
+                        painter = androidx.compose.ui.res.painterResource(R.drawable.ic_google_calendar),
+                        contentDescription = "Google Calendar",
                         modifier = Modifier.size(16.dp),
                         tint = Color.Unspecified
                     )

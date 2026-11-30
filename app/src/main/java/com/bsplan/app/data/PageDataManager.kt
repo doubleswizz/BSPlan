@@ -11,6 +11,7 @@ import android.graphics.Rect
 import android.os.FileObserver
 import androidx.compose.ui.geometry.Offset
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import com.bsplan.app.PERF_LOGS
 import com.bsplan.app.SCREEN_HEIGHT
 import com.bsplan.app.SCREEN_WIDTH
@@ -84,7 +85,7 @@ object PageDataManager {
     val log = TaggedLog("PageDataManager")
 
     // Memory pressure callback registry for propagating trim events to repository caches
-    private val memoryPressureCallbacks = mutableListOf<MemoryPressureCallback>()
+    private val memoryPressureCallbacks = java.util.concurrent.CopyOnWriteArrayList<MemoryPressureCallback>()
 
     fun registerMemoryPressureCallback(callback: MemoryPressureCallback) {
         memoryPressureCallbacks.add(callback)
@@ -629,8 +630,16 @@ object PageDataManager {
     private var entrySizeMB = LinkedHashMap<String, Int>()
 
     private val jobLock = Mutex()
-    private val dataLoadingJobs = mutableMapOf<String, Job>()
+    private val dataLoadingJobs = ConcurrentHashMap<String, Job>()
     val dataLoadingScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    @androidx.annotation.VisibleForTesting
+    internal suspend fun registerLoadingJobForTest(pageId: String, job: Job) {
+        jobLock.withLock { dataLoadingJobs[pageId] = job }
+    }
+
+    @androidx.annotation.VisibleForTesting
+    internal fun hasLoadingJobForTest(pageId: String): Boolean = dataLoadingJobs.containsKey(pageId)
 
     init {
         startFileInvalidationCollector()
@@ -948,7 +957,11 @@ object PageDataManager {
                 throw e
             } catch (e: Exception) {
                 log.e("PAGE_LOAD_FAILED: page $pageId was not loaded", e)
-                jobLock.withLock { dataLoadingJobs.remove(pageId) }
+                val currentJob = coroutineScope.coroutineContext[Job]
+                jobLock.withLock {
+                    if (currentJob != null) dataLoadingJobs.remove(pageId, currentJob)
+                    else dataLoadingJobs.remove(pageId)
+                }
                 return
             }
 
@@ -970,7 +983,7 @@ object PageDataManager {
             calculateMemoryUsage(pageId, 1)
         } catch (e: CancellationException) {
             log.w("Loading of page $pageId was cancelled.")
-            if (!validatePageDataLoaded(pageId)) removePage(pageId)
+            if (!validatePageDataLoaded(pageId)) removePageInternal(pageId, expectedJob = coroutineScope.coroutineContext[Job])
             throw e  // rethrow cancellation
         } finally {
             log.d("Loaded page $pageId")
@@ -1497,16 +1510,26 @@ object PageDataManager {
         }
     }
 
-    fun getImages(pageId: String): List<Image> = images[pageId] ?: emptyList()
-
-    fun setImages(pageId: String, images: List<Image>) {
-        this.images[pageId] = images.toMutableList()
+    fun getImages(pageId: String): List<Image> = synchronized(accessLock) {
+        images[pageId]?.toList() ?: emptyList()
     }
 
-    fun getTextAnnotations(pageId: String): List<TextAnnotation> = textAnnotations[pageId] ?: emptyList()
+    fun setImages(pageId: String, images: List<Image>) {
+        synchronized(accessLock) {
+            this.images[pageId] = images.toMutableList()
+            this.imagesById[pageId] = HashMap(images.associateBy { it.id })
+        }
+    }
+
+    fun getTextAnnotations(pageId: String): List<TextAnnotation> = synchronized(accessLock) {
+        textAnnotations[pageId]?.toList() ?: emptyList()
+    }
 
     fun setTextAnnotations(pageId: String, annotations: List<TextAnnotation>) {
-        this.textAnnotations[pageId] = annotations.toMutableList()
+        synchronized(accessLock) {
+            this.textAnnotations[pageId] = annotations.toMutableList()
+            this.textAnnotationsById[pageId] = HashMap(annotations.associateBy { it.id })
+        }
     }
 
     fun addTextAnnotation(pageId: String, annotation: TextAnnotation) {
@@ -1525,10 +1548,15 @@ object PageDataManager {
     }
 
     // Attachment methods
-    fun getAttachments(pageId: String): List<Attachment> = attachments[pageId] ?: emptyList()
+    fun getAttachments(pageId: String): List<Attachment> = synchronized(accessLock) {
+        attachments[pageId]?.toList() ?: emptyList()
+    }
 
     fun setAttachments(pageId: String, attachmentList: List<Attachment>) {
-        this.attachments[pageId] = attachmentList.toMutableList()
+        synchronized(accessLock) {
+            this.attachments[pageId] = attachmentList.toMutableList()
+            this.attachmentsById[pageId] = HashMap(attachmentList.associateBy { it.id })
+        }
     }
 
     fun addAttachment(pageId: String, attachment: Attachment) {
@@ -1553,8 +1581,8 @@ object PageDataManager {
         }
     }
 
-    fun getAttachment(attachmentId: String, pageId: String): Attachment? {
-        return attachmentsById[pageId]?.get(attachmentId)
+    fun getAttachment(attachmentId: String, pageId: String): Attachment? = synchronized(accessLock) {
+        attachmentsById[pageId]?.get(attachmentId)
     }
 
     // Phase 3 (Oct 2026): under the lock, and no crash when the page was evicted meanwhile
@@ -1580,12 +1608,12 @@ object PageDataManager {
         strokeIds.map { s -> strokesById[pageId]?.get(s) }
     }
 
-    fun getImage(imageId: String, pageId: String): Image? {
-        return imagesById[pageId]?.get(imageId)
+    fun getImage(imageId: String, pageId: String): Image? = synchronized(accessLock) {
+        imagesById[pageId]?.get(imageId)
     }
 
-    fun getImages(imageIds: List<String>, pageId: String): List<Image?> {
-        return imageIds.map { i -> imagesById[pageId]?.get(i) }
+    fun getImages(imageIds: List<String>, pageId: String): List<Image?> = synchronized(accessLock) {
+        imageIds.map { i -> imagesById[pageId]?.get(i) }
     }
 
 
@@ -1906,7 +1934,11 @@ object PageDataManager {
     @Volatile
     private var currentCacheSizeMB = 0
 
-    fun removePage(pageId: String): Boolean {
+    private val componentCallbacksRegistered = AtomicBoolean(false)
+
+    fun removePage(pageId: String): Boolean = removePageInternal(pageId, expectedJob = null)
+
+    private fun removePageInternal(pageId: String, expectedJob: Job?): Boolean {
         log.d("Removing page $pageId")
         // PERFORMANCE FIX: Check ALL protected pages, not just currentPage
         val isActive = protectedPages.contains(pageId)
@@ -1921,24 +1953,35 @@ object PageDataManager {
             log.d("Skipping removal of page $pageId: image save pending")
             return false
         }
+        if (expectedJob == null && dataLoadingJobs[pageId]?.isActive == true) {
+            log.d("Skipping removal of page $pageId: load job active")
+            return false
+        }
         synchronized(accessLock) {
             strokes.remove(pageId)
             images.remove(pageId)
             textAnnotations.remove(pageId)
             attachments.remove(pageId)
-               pageHigh.remove(pageId)
-               pageZoom.remove(pageId)
-               pageScroll.remove(pageId)
-               synchronized(bitmapCacheLock) {
-                   val keysToRemove = bitmapCache.keys.filter { it.pageId == pageId }
-                   keysToRemove.forEach { bitmapCache.remove(it) }
-               }
-               strokesById.remove(pageId)
-               imagesById.remove(pageId)
-               textAnnotationsById.remove(pageId)
+            pageHigh.remove(pageId)
+            pageZoom.remove(pageId)
+            pageScroll.remove(pageId)
+            synchronized(bitmapCacheLock) {
+                val keysToRemove = bitmapCache.keys.filter { it.pageId == pageId }
+                keysToRemove.forEach { bitmapCache.remove(it) }
+            }
+            strokesById.remove(pageId)
+            imagesById.remove(pageId)
+            textAnnotationsById.remove(pageId)
             attachmentsById.remove(pageId)
-            dataLoadingJobs.remove(pageId)
-            currentCacheSizeMB -= entrySizeMB[pageId] ?: 0
+            if (expectedJob != null) {
+                dataLoadingJobs.remove(pageId, expectedJob)
+            } else {
+                val job = dataLoadingJobs[pageId]
+                if (job != null && !job.isActive) {
+                    dataLoadingJobs.remove(pageId, job)
+                }
+            }
+            currentCacheSizeMB = maxOf(0, currentCacheSizeMB - (entrySizeMB[pageId] ?: 0))
             entrySizeMB.remove(pageId)
 
             // Unlink and possibly remove background
@@ -1957,13 +2000,24 @@ object PageDataManager {
      */
     fun cancelLoadingPage(pageId: String) {
         dataLoadingScope.launch {
-            log.d("Cancelling loading page: pageId=$pageId")
-            jobLock.withLock {
-                if (dataLoadingJobs[pageId]?.isActive == true) {
-                    dataLoadingJobs[pageId]?.cancel()
-                    removePage(pageId)
-                }
+            cancelLoadingPageNow(pageId)
+        }
+    }
+
+    internal suspend fun cancelLoadingPageNow(pageId: String) {
+        log.d("Cancelling loading page: pageId=$pageId")
+        val job = jobLock.withLock {
+            val existing = dataLoadingJobs[pageId]
+            if (existing?.isActive == true) {
+                dataLoadingJobs.remove(pageId, existing)
+                existing
+            } else {
+                null
             }
+        }
+        if (job != null) {
+            job.cancel()
+            removePageInternal(pageId, expectedJob = job)
         }
     }
 
@@ -1973,38 +2027,52 @@ object PageDataManager {
      */
     fun cancelLoadingPages(ignoredPageIds: List<String> = listOf()) {
         dataLoadingScope.launch {
-            log.d("Cancelling loading pages, ignoring: $ignoredPageIds")
-            val toCancel: List<String>
-            jobLock.withLock {
-                // Collect all pageIds with jobs that are not finished
-                toCancel = dataLoadingJobs.filter { (_, job) ->
-                    job.isActive
-                }.map { (pageId, _) -> pageId }
-                // Cancel and remove pages outside the lock
-                for (pageId in toCancel) {
-                    if (ignoredPageIds.contains(pageId)) continue
-                    val job = jobLock.withLock { dataLoadingJobs[pageId] }
-                    if (job != null && job.isActive) {
-                        job.cancel()
-                        log.d("Cancelled job for page $pageId")
-                    }
-                    log.d("Cancelling page $pageId")
-                    removePage(pageId)
+            cancelLoadingPagesNow(ignoredPageIds)
+        }
+    }
+
+    internal suspend fun cancelLoadingPagesNow(ignoredPageIds: List<String> = listOf()) {
+        log.d("Cancelling loading pages, ignoring: $ignoredPageIds")
+        val ignored = ignoredPageIds.toHashSet()
+        // Snapshot and detach under jobLock once; never re-enter jobLock or cancel/remove while holding it.
+        val toCancel = jobLock.withLock {
+            dataLoadingJobs.entries
+                .filter { (pageId, job) -> pageId !in ignored && job.isActive }
+                .map { (pageId, job) ->
+                    dataLoadingJobs.remove(pageId, job)
+                    pageId to job
                 }
-            }
+        }
+        for ((pageId, job) in toCancel) {
+            job.cancel()
+            log.d("Cancelled job for page $pageId")
+            log.d("Cancelling page $pageId")
+            removePageInternal(pageId, expectedJob = job)
         }
     }
 
     fun clearAllPages() {
         dataLoadingScope.launch {
-            log.d("Clearing loaded pages")
-            jobLock.withLock {
-                // Collect all pageIds with jobs that are not finished
-                dataLoadingJobs.forEach { (id, _) ->
-                    log.d("Clearing page $id, requested by clearAllPages")
-                    removePage(id)
+            clearAllPagesNow()
+        }
+    }
+
+    internal suspend fun clearAllPagesNow() {
+        log.d("Clearing loaded pages")
+        val entries = jobLock.withLock {
+            dataLoadingJobs.entries.map { it.key to it.value }.also { snapshot ->
+                for ((id, job) in snapshot) {
+                    if (id != currentPage && !protectedPages.contains(id) && !hasPendingPersist(id)) {
+                        dataLoadingJobs.remove(id, job)
+                    }
                 }
             }
+        }
+        for ((id, job) in entries) {
+            if (id == currentPage || protectedPages.contains(id) || hasPendingPersist(id)) continue
+            if (job.isActive) job.cancel()
+            log.d("Clearing page $id, requested by clearAllPages")
+            removePageInternal(id, expectedJob = job)
         }
     }
 
@@ -2048,7 +2116,7 @@ object PageDataManager {
             log.d("Clearing page (oldest) $pageId, requested by reduceCache")
             if (!removePage(pageId)) {
                 log.w("Skipped removing page $pageId (became active during cache cleanup)")
-                break
+                continue
             }
         }
 
@@ -2115,16 +2183,20 @@ object PageDataManager {
     }
 
     fun hasEnoughMemory(requiredMb: Int): Boolean {
-        val availableMem = Runtime.getRuntime().maxMemory() - Runtime.getRuntime().totalMemory()
+        val runtime = Runtime.getRuntime()
+        val usedMem = runtime.totalMemory() - runtime.freeMemory()
+        val availableMem = runtime.maxMemory() - usedMem
         return availableMem > requiredMb * 1024 * 1024L
     }
 
     private fun ensureMemoryCapacity(requiredMb: Int): Boolean {
-        val availableMem = ((Runtime.getRuntime().maxMemory() - Runtime.getRuntime()
-            .totalMemory()) / (1024 * 1024)).toInt()
-        if (availableMem > requiredMb) return true
-        val toFree = requiredMb - availableMem
-        freeMemory(toFree)
+        val runtime = Runtime.getRuntime()
+        val usedMem = runtime.totalMemory() - runtime.freeMemory()
+        val availableMemMb = ((runtime.maxMemory() - usedMem) / (1024 * 1024)).toInt()
+        if (availableMemMb > requiredMb) return true
+        val toFreeMb = requiredMb - availableMemMb
+        val targetCacheLimit = maxOf(0, currentCacheSizeMB - toFreeMb)
+        freeMemory(targetCacheLimit)
         return hasEnoughMemory(requiredMb)
     }
 
@@ -2132,13 +2204,13 @@ object PageDataManager {
         log.d("freeMemory($cacheSizeLimit)")
         synchronized(accessLock) {
             // A page whose image save is pending keeps its bitmap until saved (a few seconds)
-            val pagesToRemove = strokes.keys.filter { it != currentPage && !hasPendingPersist(it) }
+            val pagesToRemove = strokes.keys.filter { it != currentPage && !protectedPages.contains(it) && !hasPendingPersist(it) }
             for (pageId in pagesToRemove) {
                 if (currentCacheSizeMB <= cacheSizeLimit) break
                 log.d("Clearing page (all except current) $pageId, requested by freeMemory")
-                if(!removePage(pageId)) {
+                if (!removePage(pageId)) {
                     log.w("Skipped removing page $pageId (became active during memory cleanup)")
-                    break
+                    continue
                 }
             }
             currentCacheSizeMB = maxOf(0, currentCacheSizeMB)
@@ -2161,7 +2233,8 @@ object PageDataManager {
     }
 
     fun registerComponentCallbacks(context: Context) {
-        context.registerComponentCallbacks(object : ComponentCallbacks2 {
+        if (!componentCallbacksRegistered.compareAndSet(false, true)) return
+        context.applicationContext.registerComponentCallbacks(object : ComponentCallbacks2 {
             @Suppress("DEPRECATION")
             override fun onTrimMemory(level: Int) {
                 log.d("onTrimMemory: $level, currentCacheSizeMB: $currentCacheSizeMB")
@@ -2169,19 +2242,32 @@ object PageDataManager {
                     // for API <34
                     ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> {
                         clearPreviewCache()
+                        com.bsplan.app.editor.drawing.clearImageCache()
+                        com.bsplan.app.editor.drawing.MonthPlannerCanvasRenderer.clearCache()
+                        com.bsplan.app.editor.drawing.DayPlannerCanvasRenderer.clearCache()
                         clearAllCache()
                     }
-                    ComponentCallbacks2.TRIM_MEMORY_MODERATE -> freeMemory(32)
+                    ComponentCallbacks2.TRIM_MEMORY_MODERATE -> {
+                        com.bsplan.app.editor.drawing.clearImageCache()
+                        freeMemory(32)
+                    }
                     ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> {
                         clearPreviewCache()
+                        com.bsplan.app.editor.drawing.clearImageCache()
+                        com.bsplan.app.editor.drawing.MonthPlannerCanvasRenderer.clearCache()
+                        com.bsplan.app.editor.drawing.DayPlannerCanvasRenderer.clearCache()
                         freeMemory(64)
                     }
                     ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
                         clearPreviewCache()
+                        com.bsplan.app.editor.drawing.clearImageCache()
                         freeMemory(128)
                     }
                     ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> freeMemory(256)
-                    ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> freeMemory(32)
+                    ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> {
+                        com.bsplan.app.editor.drawing.clearImageCache()
+                        freeMemory(32)
+                    }
                     ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> freeMemory(10)
                 }
                 // Notify registered callbacks for repository cache clearing
@@ -2196,6 +2282,8 @@ object PageDataManager {
             @Deprecated("Deprecated in Java")
             override fun onLowMemory() {
                 // Handle legacy low-memory callback (API < 14)
+                clearPreviewCache()
+                com.bsplan.app.editor.drawing.clearImageCache()
                 clearAllCache()
             }
         })

@@ -91,7 +91,7 @@ object AppUpdateChecker {
 
     /**
      * The update a `releases/latest` answer offers, or null when it is a draft or prerelease, or has
-     * no `booxday-*.apk` asset with a SHA-256 digest (nothing to verify a download against).
+     * no matching BSPlan APK asset with a SHA-256 digest (nothing to verify a download against).
      */
     fun parseRelease(body: String): UpdateInfo? {
         val release = try {

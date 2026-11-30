@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import java.util.concurrent.ConcurrentHashMap
 
 class SecureStorageUnavailableException(message: String, cause: Throwable) :
     IllegalStateException(message, cause)
@@ -15,6 +16,8 @@ class LazyEncryptedPrefs(
     private val tag: String,
     private val legacyPrefsName: String? = null
 ) {
+    private val appContext = context.applicationContext
+
     @Volatile
     private var prefs: SharedPreferences? = null
 
@@ -36,6 +39,10 @@ class LazyEncryptedPrefs(
 
     fun getOrThrow(): SharedPreferences {
         prefs?.let { return it }
+        cachedPrefs[prefsName]?.let {
+            prefs = it
+            return it
+        }
 
         recentError()?.let {
             throw SecureStorageUnavailableException(
@@ -44,8 +51,13 @@ class LazyEncryptedPrefs(
             )
         }
 
-        synchronized(this) {
+        val lock = prefsLocks.computeIfAbsent(prefsName) { Any() }
+        synchronized(lock) {
             prefs?.let { return it }
+            cachedPrefs[prefsName]?.let {
+                prefs = it
+                return it
+            }
             recentError()?.let {
                 throw SecureStorageUnavailableException(
                     "Encrypted preferences unavailable for $prefsName",
@@ -61,7 +73,7 @@ class LazyEncryptedPrefs(
                 // here; its contents are unrecoverable, so start the file fresh once
                 Log.w(tag, "Encrypted preferences $prefsName can't be decrypted; recreating", first)
                 try {
-                    context.deleteSharedPreferences(prefsName)
+                    appContext.deleteSharedPreferences(prefsName)
                     create()
                 } catch (second: Throwable) {
                     fail(second)
@@ -71,12 +83,12 @@ class LazyEncryptedPrefs(
     }
 
     private fun create(): SharedPreferences {
-        val masterKey = MasterKey.Builder(context)
+        val masterKey = MasterKey.Builder(appContext)
             .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
             .build()
 
         val target = EncryptedSharedPreferences.create(
-            context,
+            appContext,
             prefsName,
             masterKey,
             EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
@@ -84,6 +96,7 @@ class LazyEncryptedPrefs(
         )
         migrateLegacyIfNeeded(target, masterKey)
         return target.also {
+            cachedPrefs[prefsName] = it
             prefs = it
             initError = null
         }
@@ -92,11 +105,11 @@ class LazyEncryptedPrefs(
     private fun migrateLegacyIfNeeded(target: SharedPreferences, masterKey: MasterKey) {
         val legacyName = legacyPrefsName ?: return
         if (target.all.isNotEmpty()) return
-        val legacyFile = java.io.File(context.applicationInfo.dataDir, "shared_prefs/$legacyName.xml")
+        val legacyFile = java.io.File(appContext.applicationInfo.dataDir, "shared_prefs/$legacyName.xml")
         if (!legacyFile.exists()) return
         runCatching {
             val legacy = EncryptedSharedPreferences.create(
-                context,
+                appContext,
                 legacyName,
                 masterKey,
                 EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
@@ -115,9 +128,12 @@ class LazyEncryptedPrefs(
                         is Set<*> -> @Suppress("UNCHECKED_CAST") editor.putStringSet(k, v as Set<String>)
                     }
                 }
-                editor.commit()
+                if (!editor.commit()) {
+                    Log.w(tag, "Failed to commit migrated preferences from $legacyName; preserving legacy file")
+                    return
+                }
             }
-            context.deleteSharedPreferences(legacyName)
+            appContext.deleteSharedPreferences(legacyName)
             Log.i(tag, "Migrated encrypted preferences from $legacyName to $prefsName")
         }.onFailure { e ->
             Log.w(tag, "Could not migrate legacy preferences $legacyName: ${e.message}")
@@ -146,5 +162,7 @@ class LazyEncryptedPrefs(
 
     private companion object {
         const val RETRY_AFTER_MS = 60_000L
+        val cachedPrefs = ConcurrentHashMap<String, SharedPreferences>()
+        val prefsLocks = ConcurrentHashMap<String, Any>()
     }
 }

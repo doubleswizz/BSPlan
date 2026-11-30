@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.Icon
 import androidx.compose.material.Text
@@ -29,6 +30,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -58,6 +60,7 @@ import com.bsplan.app.data.datastore.AppSettings
 import com.bsplan.app.data.db.CalendarEvent
 import com.bsplan.app.editor.DrawCanvas
 import com.bsplan.app.editor.drawing.MonthPlannerCanvasRenderer
+import com.bsplan.app.ui.attention.SettingsAttention
 import com.bsplan.app.ui.noRippleClickable
 import com.bsplan.app.ui.theme.EInkTheme
 import java.text.DateFormatSymbols
@@ -86,6 +89,8 @@ fun MonthPlannerHeaderBar(
     onDataBackup: () -> Unit = {},
     onBooxNotesSettings: () -> Unit = {},
     onAbout: () -> Unit = {},
+    attention: SettingsAttention = SettingsAttention(),
+    isStandaloneMode: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     if (PlannerNavigationState.mode != PlannerViewMode.Month) return
@@ -240,6 +245,24 @@ fun MonthPlannerHeaderBar(
                         tint = EInkTheme.Colors.primary,
                         modifier = Modifier.size(24.dp)
                     )
+                    val pendingCount = attention.count
+                    if (pendingCount > 0) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(top = 4.dp, end = 4.dp)
+                                .size(16.dp)
+                                .background(EInkTheme.Colors.primary, CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = pendingCount.toString(),
+                                color = EInkTheme.Colors.white,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -274,7 +297,9 @@ fun MonthPlannerHeaderBar(
                     showSettingsMenu = false
                     onAbout()
                 },
-                onClose = { showSettingsMenu = false }
+                onClose = { showSettingsMenu = false },
+                attention = attention,
+                isStandaloneMode = isStandaloneMode
             )
         }
 
@@ -305,10 +330,10 @@ fun MonthYearPickerPopup(
     }
 
     DisposableEffect(Unit) {
-        DrawCanvas.mainScreenModalVisible.value = true
+        DrawCanvas.acquireModalBlock("month_year_picker")
         DrawCanvas.forceUnfreeze()
         onDispose {
-            DrawCanvas.mainScreenModalVisible.value = false
+            DrawCanvas.releaseModalBlock("month_year_picker")
         }
     }
 
@@ -436,7 +461,7 @@ fun MonthYearPickerPopup(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(42.dp)
+                        .height(44.dp)
                         .border(
                             width = EInkTheme.Global.borderWidth,
                             color = Color(0xFFD32F2F),
@@ -460,7 +485,7 @@ fun MonthYearPickerPopup(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(42.dp)
+                        .height(44.dp)
                         .border(
                             width = EInkTheme.Global.borderWidth,
                             color = EInkTheme.Colors.borderStrong,
@@ -495,7 +520,7 @@ fun PlannerHeaderActionButton(
 ) {
     Row(
         modifier = modifier
-            .height(38.dp)
+            .height(44.dp)
             .border(
                 width = 1.8.dp,
                 color = accentColor,
@@ -631,6 +656,8 @@ fun MonthPlannerEffects(
     datesWithEvents: Set<String>,
     datesWithTasks: Set<String>,
     loadEventsForDay: suspend (String) -> List<CalendarEvent>,
+    loadEventsForRange: (suspend (String, String) -> Map<String, List<CalendarEvent>>)? = null,
+    eventsRevisionFlow: kotlinx.coroutines.flow.StateFlow<Int>? = null,
     onEnsureMemosTab: () -> Unit,
     syncRevision: Int = 0,
     onMonthYearSelected: (newYear: Int, newMonthZeroBased: Int) -> Unit = { _, _ -> }
@@ -638,6 +665,14 @@ fun MonthPlannerEffects(
     val context = LocalContext.current
     val mode = PlannerNavigationState.mode
     val latestOnMonthYearSelected = rememberUpdatedState(onMonthYearSelected)
+    val eventsRevision = eventsRevisionFlow?.collectAsState()?.value ?: 0
+    var taskChangeRevision by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(Unit) {
+        com.bsplan.app.data.db.TaskRepository.taskChanged.collect {
+            taskChangeRevision++
+        }
+    }
 
     DisposableEffect(Unit) {
         PlannerNavigationState.onSelectMonthYear = { newYear, newMonth ->
@@ -665,14 +700,18 @@ fun MonthPlannerEffects(
     }
 
     LaunchedEffect(
+        mode,
         year,
         monthZeroBased,
         firstDayOfWeek,
         datesWithNotes,
         datesWithEvents,
         datesWithTasks,
-        syncRevision
+        syncRevision,
+        eventsRevision,
+        taskChangeRevision
     ) {
+        if (mode != PlannerViewMode.Month) return@LaunchedEffect
         val previous = MonthPlannerGridState.currentGrid
         val grid = MonthPlannerGridState.loadMonthGrid(
             context = context,
@@ -681,7 +720,8 @@ fun MonthPlannerEffects(
             selectedDate = selectedDate,
             firstDayOfWeek = firstDayOfWeek,
             datesWithNotes = datesWithNotes,
-            loadEventsForDay = loadEventsForDay
+            loadEventsForDay = loadEventsForDay,
+            loadEventsForRange = loadEventsForRange
         )
         MonthPlannerGridState.currentGrid = grid
         if (PlannerNavigationState.mode == PlannerViewMode.Month && !monthGridVisuallyEqual(previous, grid)) {

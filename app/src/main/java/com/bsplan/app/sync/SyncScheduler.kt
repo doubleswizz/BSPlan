@@ -124,6 +124,8 @@ class SyncScheduler(private val context: Context) {
         Log.d(TAG, "Cancelling all sync jobs")
         workManager.cancelUniqueWork(SyncWorker.WORK_NAME_PERIODIC)
         workManager.cancelUniqueWork(SyncWorker.WORK_NAME_IMMEDIATE)
+        workManager.cancelUniqueWork(WORK_NAME_PENDING_PUSH)
+        workManager.cancelUniqueWork(BackgroundSyncWorker.WORK_NAME)
         Log.i(TAG, "All sync jobs cancelled")
     }
 

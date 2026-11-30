@@ -88,33 +88,6 @@ class UnifiedOcrReliabilityHelpersTest {
     }
 
     @Test
-    fun filterCompletedQueueItems_usesCompositeQueueIdentity() {
-        val memoPage = OcrQueueItem(
-            sourceType = OcrSource.MEMO,
-            sourceId = "2026-03-07",
-            pageId = "page-1",
-            sourceCreatedAt = 1L,
-            sourceModifiedAt = 2L
-        )
-        val booxPage = OcrQueueItem(
-            sourceType = OcrSource.BOOX_NOTE,
-            sourceId = "note-1",
-            pageId = "page-1",
-            sourceCreatedAt = 3L,
-            sourceModifiedAt = 4L
-        )
-
-        val remaining = filterCompletedQueueItems(
-            queue = listOf(memoPage, booxPage),
-            completedQueueIds = setOf(memoPage.stableQueueId())
-        )
-
-        assertEquals(1, remaining.size)
-        assertEquals(booxPage.stableQueueId(), remaining.single().stableQueueId())
-        assertTrue(remaining.any { it.pageId == "page-1" })
-    }
-
-    @Test
     fun buildFailedPage_forNewRowStartsFailureTracking() {
         val failed = buildFailedPage(
             existingPage = null,

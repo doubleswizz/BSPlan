@@ -65,6 +65,8 @@ object AppUpdateGate {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var job: Job? = null
+    private var autoCheckJob: Job? = null
+    @Volatile private var pendingConfirmIntent: android.content.Intent? = null
     private var startedAtMs = 0L
 
     /** MainActivity.onCreate: clears old downloads and plans the launch check. */
@@ -73,17 +75,31 @@ object AppUpdateGate {
         startedAtMs = SystemClock.elapsedRealtime()
         val app = context.applicationContext
         scope.launch(Dispatchers.IO) { removeOldDownloads(app) }
-        scope.launch {
+        autoCheckJob?.cancel()
+        autoCheckJob = scope.launch {
             delay(LAUNCH_DELAY_MS)
             checkAutomatically(app)
         }
     }
 
     /**
-     * MainActivity.onResume: back from the permission screen with the switch on → download now.
-     * Otherwise, when the app has been running for over a day since the last check, check again.
+     * MainActivity.onResume:
+     * - If Android 12+ BAL deferred an install confirmation dialog while BSPlan was backgrounded, show it now.
+     * - If back from the permission screen with the switch on → download now.
+     * - Otherwise, when the app has been running for over a day since the last check, check again.
      */
     fun onResume(context: Context) {
+        val pendingConfirm = pendingConfirmIntent
+        if (pendingConfirm != null) {
+            pendingConfirmIntent = null
+            runCatching {
+                context.startActivity(pendingConfirm.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+            }.onFailure { e ->
+                Log.e(TAG, "Deferred install confirmation failed: ${e.message}")
+                fail("The update couldn't be installed.")
+            }
+            return
+        }
         val app = context.applicationContext
         val current = state
         if (current is State.NeedsPermission) {
@@ -91,9 +107,15 @@ object AppUpdateGate {
             return
         }
         if (startedAtMs == 0L || SystemClock.elapsedRealtime() - startedAtMs < 2 * LAUNCH_DELAY_MS) return
+        if (autoCheckJob?.isActive == true) return
         if (System.currentTimeMillis() - prefs(app).getLong(KEY_LAST_CHECK, 0L) > DAY_MS) {
-            scope.launch { checkAutomatically(app) }
+            autoCheckJob = scope.launch { checkAutomatically(app) }
         }
+    }
+
+    /** Stores a deferred PackageInstaller confirmation Intent for launch on next resume (Android 12+ BAL fallback). */
+    fun deferInstallConfirmation(confirmIntent: android.content.Intent) {
+        pendingConfirmIntent = confirmIntent
     }
 
     private suspend fun checkAutomatically(app: Context) {
@@ -116,6 +138,7 @@ object AppUpdateGate {
     /** About → Check for Updates. [pretendVersion]: debug builds test the flow as an older version. */
     fun checkNow(context: Context, pretendVersion: String? = null) {
         if (job?.isActive == true) return
+        autoCheckJob?.cancel()
         val app = context.applicationContext
         state = State.Checking
         job = scope.launch {
@@ -173,7 +196,9 @@ object AppUpdateGate {
     }
 
     private fun startDownload(app: Context, info: AppUpdateChecker.UpdateInfo) {
+        autoCheckJob?.cancel()
         job?.cancel()
+        pendingConfirmIntent = null
         state = State.Downloading(info, 0)
         job = scope.launch {
             val result = AppUpdateDownloader.download(app, info) { percent ->

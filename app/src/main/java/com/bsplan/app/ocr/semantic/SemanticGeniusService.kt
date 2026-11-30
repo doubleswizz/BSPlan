@@ -17,7 +17,6 @@ import com.bsplan.app.data.db.UnifiedOcrSearchResult
 import com.bsplan.app.data.db.UnifiedOcrText
 import com.bsplan.app.data.db.UserActivityPattern
 import com.bsplan.app.data.db.UserActivityPatternDao
-import com.bsplan.app.ocr.OcrQuotaManager
 import java.util.concurrent.TimeUnit
 import com.bsplan.app.ocr.model.*
 import com.bsplan.app.ocr.semantic.classification.ConceptBridgeLoader
@@ -260,25 +259,18 @@ class SemanticGeniusService(context: Context) {
     // Database for direct DAO access (Phase 6 - reindexing)
     private val database by lazy { AppDatabase.getDatabase(appContext) }
 
-    // Server-authoritative OCR config and feature gates
-    private val quotaManager by lazy { OcrQuotaManager(appContext) }
-
     // Dictionary Loader for event patterns (Phase 7 - Dictionary Consolidation)
     private val dictionaryLoader by lazy { DictionaryLoader(appContext) }
 
     // Event patterns dictionary loaded from JSON (Phase 7)
     private val eventPatterns: EventPatternsDictionary by lazy { dictionaryLoader.loadEventPatterns() }
 
-    // Concept Bridges for semantic expansion (Phase 8 - Structural Fixes)
-    init {
+    private fun ensureConceptBridges() {
         ConceptBridgeLoader.initialize(appContext)
     }
 
     private fun isSemanticExtractionRuntimeEnabled(action: String): Boolean {
-        if (!quotaManager.isSemanticExtractionEnabled) {
-            Log.i(TAG, "Skipping $action because semantic extraction is disabled (${quotaManager.describeAppliedConfig()})")
-            return false
-        }
+        ensureConceptBridges()
         return true
     }
 

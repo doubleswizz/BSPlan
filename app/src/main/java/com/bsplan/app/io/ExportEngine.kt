@@ -144,8 +144,7 @@ class ExportEngine(
 
         val saved = ExportFiles.save(
             context, folderUri, "$baseFileName.pdf", PDF_MIME_TYPE, options.overwrite,
-            fallback = options.fallbackFolderUri,
-            finish = { file -> options.pdfTitle?.let { PdfTitle.set(file, it) } }
+            fallback = options.fallbackFolderUri
         ) { out ->
             PdfDocument().use { doc ->
                 var nextPageNumber = 1

@@ -13,6 +13,7 @@ import com.bsplan.app.data.db.LocalEvent
 import com.bsplan.app.data.db.LocalEventRepository
 import com.bsplan.app.data.db.SyncStatus
 import com.bsplan.app.data.db.TaskRepository
+import com.bsplan.app.data.db.expandCoveredDayIds
 import com.bsplan.app.data.db.shownEventDaysInMonth
 import com.bsplan.app.data.model.ProviderId
 import com.bsplan.app.ocr.model.OcrSource
@@ -28,10 +29,7 @@ import com.bsplan.app.sync.GoogleAuthManager
 import com.bsplan.app.sync.MultiAccountSyncManager
 import com.bsplan.app.sync.NewEventData
 import com.bsplan.app.sync.UpdateEventData
-import com.bsplan.app.sync.outlook.OutlookAuthManager
-import com.bsplan.app.sync.outlook.OutlookCalendarService
 import com.bsplan.app.sync.provider.GoogleCalendarProvider
-import com.bsplan.app.sync.provider.OutlookCalendarProvider
 import com.bsplan.app.sync.provider.CalendarProviderException
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
@@ -79,11 +77,8 @@ class EventsViewModel(application: Application) : AndroidViewModel(application) 
     private val selectionDao = db.calendarSelectionDao()
     private val localCalendarDao = db.localCalendarDao()
     private val localEventDao = db.localEventDao()
-    private val outlookAuthManager = OutlookAuthManager(application)
-    private val outlookCalendarService = OutlookCalendarService(outlookAuthManager)
     private val googleProvider = GoogleCalendarProvider(application, authManager, syncManager, accountDao, eventRepository)
-    private val outlookProvider = OutlookCalendarProvider(application, outlookAuthManager, outlookCalendarService, accountDao)
-    private val multiAccountSyncManager = MultiAccountSyncManager(application, googleProvider, outlookProvider, accountDao, selectionDao, eventRepository)
+    private val multiAccountSyncManager = MultiAccountSyncManager(application, googleProvider, accountDao, selectionDao, eventRepository)
     private val offlineChanges = com.bsplan.app.sync.OfflineEventChanges(localEventRepository, localEventDao, eventRepository)
 
     // Operation state
@@ -104,14 +99,12 @@ class EventsViewModel(application: Application) : AndroidViewModel(application) 
     private val _sourceFilter = MutableStateFlow(CalendarSourceFilter())
     val sourceFilter: StateFlow<CalendarSourceFilter> = _sourceFilter.asStateFlow()
 
-    init {
-        // Initialize Outlook MSAL for event operations
-        // This is required because EventsViewModel has its own OutlookAuthManager instance
-        // (separate from MainScreen's instance which is initialized via MultiAccountSyncViewModel)
-        viewModelScope.launch {
-            outlookAuthManager.initialize()
-        }
+    // Monotonic revision bumped whenever local/cloud events or filters change so Month View refreshes immediately
+    private val _dataRevision = MutableStateFlow(0)
+    val dataRevision: StateFlow<Int> = _dataRevision.asStateFlow()
 
+    private fun notifyEventsChanged() {
+        _dataRevision.value = _dataRevision.value + 1
     }
 
 
@@ -285,6 +278,75 @@ class EventsViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /**
+     * Batch-loads all shown events for every date in [startDate]..[endDate] in 2 Room queries
+     * instead of 2 queries per day (~60 queries per month).
+     */
+    suspend fun shownEventsForDateRange(
+        startDate: String,
+        endDate: String
+    ): Map<String, List<CalendarEvent>> = withContext(Dispatchers.IO) {
+        val filter = _sourceFilter.value
+        val cloudAll = eventRepository.getEventsInRangeFiltered(startDate, endDate)
+        val localAll = if (filter.showLocal) {
+            val start = runCatching { LocalDate.parse(startDate) }.getOrNull()
+            val end = runCatching { LocalDate.parse(endDate) }.getOrNull()
+            if (start != null && end != null) {
+                localEventRepository.getEventsForRange(start, end)
+            } else {
+                emptyList()
+            }
+        } else {
+            emptyList()
+        }
+
+        val cloudByDay = HashMap<String, MutableList<CalendarEvent>>()
+        for (ev in cloudAll) {
+            val s = maxOf(ev.dayId, startDate)
+            val e = minOf(ev.endDayId.ifBlank { ev.dayId }, endDate)
+            if (s <= e) {
+                for (day in expandCoveredDayIds(s, e)) {
+                    cloudByDay.getOrPut(day) { mutableListOf() }.add(ev)
+                }
+            }
+        }
+
+        val localByDay = HashMap<String, MutableList<LocalEvent>>()
+        for (ev in localAll) {
+            val s = maxOf(ev.dayId, startDate)
+            val e = minOf(ev.endDayId.ifBlank { ev.dayId }, endDate)
+            if (s <= e) {
+                for (day in expandCoveredDayIds(s, e)) {
+                    localByDay.getOrPut(day) { mutableListOf() }.add(ev)
+                }
+            }
+        }
+
+        val allDays = LinkedHashSet<String>(cloudByDay.size + localByDay.size).apply {
+            addAll(cloudByDay.keys)
+            addAll(localByDay.keys)
+        }
+
+        val result = HashMap<String, List<CalendarEvent>>(allDays.size)
+        for (day in allDays) {
+            val dayCloud = cloudByDay[day].orEmpty()
+            val dayLocal = if (filter.showLocal) {
+                com.bsplan.app.today.ShownEvents
+                    .tabletOnly(dayCloud, localByDay[day].orEmpty())
+                    .map { it.toCalendarEvent() }
+            } else {
+                emptyList()
+            }
+            val combined = (cloudShown(dayCloud, filter) + dayLocal).sortedWith(
+                compareByDescending<CalendarEvent> { it.isAllDay }.thenBy { it.startTime }
+            )
+            if (combined.isNotEmpty()) {
+                result[day] = combined
+            }
+        }
+        result
+    }
+
+    /**
      * Get a single event by ID
      */
     suspend fun getEventById(eventId: String): CalendarEvent? {
@@ -388,6 +450,7 @@ class EventsViewModel(application: Application) : AndroidViewModel(application) 
 
                     _lastOperationMessage.value = "Event created"
                     _lastOperationSuccess.value = true
+                notifyEventsChanged()
                     Log.i(TAG, "Local event created: ${localEvent.id}")
 
                     // Convert to CalendarEvent for callback compatibility
@@ -462,6 +525,7 @@ class EventsViewModel(application: Application) : AndroidViewModel(application) 
                 syncScheduler.requestPendingPush()
                 _lastOperationMessage.value = "Event created (will sync when online)"
                 _lastOperationSuccess.value = true
+                notifyEventsChanged()
                 _operationInProgress.value = false
                 onResult(EventOperationResult.Success(pendingEvent.toCalendarEvent()))
                 return@launch
@@ -525,6 +589,7 @@ class EventsViewModel(application: Application) : AndroidViewModel(application) 
                     localEventRepository.createEvent(localEvent)
                     _lastOperationMessage.value = "Event created"
                     _lastOperationSuccess.value = true
+                notifyEventsChanged()
                     _operationInProgress.value = false
                     onResult(EventOperationResult.Success(cloudEvent))
                 },
@@ -682,6 +747,7 @@ class EventsViewModel(application: Application) : AndroidViewModel(application) 
                     syncScheduler.requestPendingPush()
                     _lastOperationMessage.value = "Event updated (will sync when online)"
                     _lastOperationSuccess.value = true
+                notifyEventsChanged()
                     _selectedEvent.value = edited
                     _operationInProgress.value = false
                     onResult(EventOperationResult.Success(edited))
@@ -751,6 +817,7 @@ class EventsViewModel(application: Application) : AndroidViewModel(application) 
 
                         _lastOperationMessage.value = "Event updated"
                         _lastOperationSuccess.value = true
+                notifyEventsChanged()
                         _selectedEvent.value = updatedEvent
                         _operationInProgress.value = false
                         onResult(EventOperationResult.Success(updatedEvent))
@@ -837,6 +904,7 @@ class EventsViewModel(application: Application) : AndroidViewModel(application) 
 
                     _lastOperationMessage.value = "Event updated"
                     _lastOperationSuccess.value = true
+                notifyEventsChanged()
                     Log.i(TAG, "Local event updated: ${updatedEvent.id}")
 
                     val calendarEvent = updatedEvent.toCalendarEvent()
@@ -1035,6 +1103,7 @@ class EventsViewModel(application: Application) : AndroidViewModel(application) 
 
                     _lastOperationMessage.value = "Event synced to ${AccountServiceNames.of(providerId, accountId)}"
                     _lastOperationSuccess.value = true
+                notifyEventsChanged()
                     _selectedEvent.value = cloudEvent
                     _operationInProgress.value = false
                     onResult(EventOperationResult.Success(cloudEvent))
@@ -1098,6 +1167,7 @@ class EventsViewModel(application: Application) : AndroidViewModel(application) 
                     syncScheduler.requestPendingPush()
                     _lastOperationMessage.value = "Event will be deleted when online"
                     _lastOperationSuccess.value = true
+                notifyEventsChanged()
                     _selectedEvent.value = null
                     _operationInProgress.value = false
                     onResult(EventOperationResult.Success(Unit))
@@ -1125,6 +1195,7 @@ class EventsViewModel(application: Application) : AndroidViewModel(application) 
                         }
                         _lastOperationMessage.value = "Event deleted"
                         _lastOperationSuccess.value = true
+                notifyEventsChanged()
                         _selectedEvent.value = null
                         _operationInProgress.value = false
                         onResult(EventOperationResult.Success(Unit))
@@ -1210,6 +1281,7 @@ class EventsViewModel(application: Application) : AndroidViewModel(application) 
                         }
                         _lastOperationMessage.value = "Event deleted"
                         _lastOperationSuccess.value = true
+                notifyEventsChanged()
                         _selectedEvent.value = null
                         Log.i(TAG, "Synced event deleted (${deleteProvider.displayName} + local): ${event.id}")
                         _operationInProgress.value = false
@@ -1224,6 +1296,7 @@ class EventsViewModel(application: Application) : AndroidViewModel(application) 
                                 syncScheduler.requestPendingPush()
                                 _lastOperationMessage.value = "Event will be deleted when online"
                                 _lastOperationSuccess.value = true
+                notifyEventsChanged()
                                 _selectedEvent.value = null
                                 Log.i(TAG, "Synced event marked PENDING_DELETE for ${deleteProvider.displayName} (offline): ${event.id}")
                                 _operationInProgress.value = false
@@ -1276,6 +1349,7 @@ class EventsViewModel(application: Application) : AndroidViewModel(application) 
                         }
                         _lastOperationMessage.value = "Event deleted"
                         _lastOperationSuccess.value = true
+                notifyEventsChanged()
                         _selectedEvent.value = null
                         Log.i(TAG, "Synced event deleted (Google + local): ${event.id}")
                         _operationInProgress.value = false
@@ -1289,6 +1363,7 @@ class EventsViewModel(application: Application) : AndroidViewModel(application) 
                         syncScheduler.requestPendingPush()
                         _lastOperationMessage.value = "Event will be deleted when online"
                         _lastOperationSuccess.value = true
+                notifyEventsChanged()
                         _selectedEvent.value = null
                         Log.i(TAG, "Synced event marked PENDING_DELETE (offline): ${event.id}")
                         _operationInProgress.value = false
@@ -1301,6 +1376,7 @@ class EventsViewModel(application: Application) : AndroidViewModel(application) 
                         }
                         _lastOperationMessage.value = "Event deleted"
                         _lastOperationSuccess.value = true
+                notifyEventsChanged()
                         _selectedEvent.value = null
                         Log.i(TAG, "Synced event deleted locally (not signed in): ${event.id}")
                         _operationInProgress.value = false
@@ -1327,6 +1403,7 @@ class EventsViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 _lastOperationMessage.value = "Event deleted"
                 _lastOperationSuccess.value = true
+                notifyEventsChanged()
                 _selectedEvent.value = null
                 Log.i(TAG, "Local event deleted: ${event.id}")
                 _operationInProgress.value = false
@@ -1437,10 +1514,10 @@ class EventsViewModel(application: Application) : AndroidViewModel(application) 
                 } else {
                     _lastOperationMessage.value = "Event moved to local only"
                 }
-                _lastOperationSuccess.value = true
-
                 eventRepository.deleteById(cloudEvent.id)
                 semanticGeniusService.deleteEventProfile(OcrSource.CALENDAR_EVENT, cloudEvent.id)
+                _lastOperationSuccess.value = true
+                notifyEventsChanged()
 
                 Result.success(localEvent)
             }
@@ -1496,6 +1573,7 @@ class EventsViewModel(application: Application) : AndroidViewModel(application) 
         if (!currentFilter.isEnabled(source)) {
             // Enabling a source is always allowed
             _sourceFilter.value = currentFilter.toggle(source)
+            notifyEventsChanged()
             Log.d(TAG, "Source filter toggled ON: $source")
             return true
         }
@@ -1505,6 +1583,7 @@ class EventsViewModel(application: Application) : AndroidViewModel(application) 
             return false
         }
         _sourceFilter.value = currentFilter.toggle(source)
+        notifyEventsChanged()
         Log.d(TAG, "Source filter toggled OFF: $source")
         return true
     }
@@ -1515,6 +1594,7 @@ class EventsViewModel(application: Application) : AndroidViewModel(application) 
      */
     fun setSourceFilter(filter: CalendarSourceFilter) {
         _sourceFilter.value = filter
+        notifyEventsChanged()
         Log.d(TAG, "Source filter updated: local=${filter.showLocal}, google=${filter.showGoogle}, outlook=${filter.showOutlook}, caldav=${filter.showCalDav}")
     }
 
@@ -1546,6 +1626,7 @@ class EventsViewModel(application: Application) : AndroidViewModel(application) 
      */
     suspend fun convertAllToLocalOnly() = withContext(Dispatchers.IO) {
         localEventRepository.convertAllToLocalOnly()
+        notifyEventsChanged()
     }
 
     /**
@@ -1553,6 +1634,7 @@ class EventsViewModel(application: Application) : AndroidViewModel(application) 
      */
     suspend fun deleteAllSyncedEvents() = withContext(Dispatchers.IO) {
         localEventRepository.deleteAllSyncedEvents()
+        notifyEventsChanged()
     }
 
     /**
@@ -1568,6 +1650,7 @@ class EventsViewModel(application: Application) : AndroidViewModel(application) 
         eventRepository.clearCache()
         // Also clear synced LocalEvents
         localEventRepository.deleteAllSyncedEvents()
+        notifyEventsChanged()
         Log.i(TAG, "All synced events cleared")
     }
 
@@ -1585,6 +1668,7 @@ class EventsViewModel(application: Application) : AndroidViewModel(application) 
         localEventRepository.invalidateCache()
         eventRepository.invalidateEventsCache()
         invalidateEventsFlowCache()  // Clear shared StateFlows so new Room subscriptions are created
+        notifyEventsChanged()
     }
 
     // ========== DUE TASKS (Events Panel "Due" Tab) ==========

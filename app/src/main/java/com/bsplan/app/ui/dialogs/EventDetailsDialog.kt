@@ -1230,7 +1230,6 @@ internal fun EventNotesSection(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(EInkTheme.Global.spacing)
             ) {
-                NotePageThumbnail(note = note)
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = note.title,
@@ -1241,7 +1240,7 @@ internal fun EventNotesSection(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = noteMetaLine(note, withDay = true),
+                        text = "${note.pageCount} page${if (note.pageCount == 1) "" else "s"} • ${note.originalDate}",
                         fontSize = EInkTheme.Typography.bodyMedium,
                         color = EInkTheme.Colors.darkGray,
                         maxLines = 1,

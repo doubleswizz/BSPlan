@@ -205,11 +205,7 @@ fun BackupFilePickerDialog(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(24.dp),
-                                        color = EInkTheme.Colors.darkGray,
-                                        strokeWidth = 2.dp
-                                    )
+                                    com.bsplan.app.ui.components.EinkLoadingDotsInline(color = EInkTheme.Colors.darkGray)
                                     Spacer(Modifier.height(12.dp))
                                     Text(
                                         "Scanning for backups...",

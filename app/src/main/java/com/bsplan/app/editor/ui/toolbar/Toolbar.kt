@@ -1250,17 +1250,7 @@ fun SharedToolbar(
                     )
                 }
 
-                // Boox Notes (Oct 2026): shared by the Boox Notes button and its page in the toolbar menu (≡)
-                // Check if we have file access permission
-                val hasBooxPermission = com.bsplan.app.booxnotes.BooxNotesAccess.has(context)
-                // The "!" follows the Settings gear: only for access that was given and is gone
-                val showBooxAlert = !hasBooxPermission && GlobalAppSettings.current.setupChecklist.booxNotesConfigured
-                val notesTool: @Composable () -> Unit = {
-                        NotesButton(
-                            modifier = Modifier.size(EInkTheme.Toolbar.buttonSizeMedium * LocalToolbarIconScale.current),  // Enlarged for touch
-                            showAlert = showBooxAlert
-                        )
-                }
+                val notesTool: @Composable () -> Unit = { }
 
                 // Quick Add - opens TypeTaskDialog for next empty row (or creates new page)
                 val onQuickAdd: () -> Unit = {
@@ -1840,8 +1830,8 @@ fun SharedToolbar(
                                 onQuickAdd = onQuickAdd,
                                 onSortByPriority = onSortByPriority,
                                 onTaskBreakdown = onTaskBreakdown,
-                                hasBooxPermission = hasBooxPermission,
-                                showBooxAlert = showBooxAlert,
+                                hasBooxPermission = false,
+                                showBooxAlert = false,
                                 closeToolbarMenu = closeToolbarMenu
                             )
                         )

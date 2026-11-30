@@ -98,10 +98,6 @@ fun AccountCalendarList(
     error: String? = null,
     lastSyncMessage: String? = null,
     onReauth: (() -> Unit)? = null,
-    /** A CalDAV account: what its server has and what it's used for (owner decision 78); null for Google and Outlook. */
-    uses: CalDavUses? = null,
-    onUseCalendars: (Boolean) -> Unit = {},
-    onUseTasks: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
     // Legacy parameter name for backward compatibility - maps to onDisconnectAccount
     onRemoveAccount: (() -> Unit)? = null
@@ -152,13 +148,8 @@ fun AccountCalendarList(
                     .padding(EInkTheme.Global.paddingMedium),
                 verticalArrangement = Arrangement.spacedBy(EInkTheme.Global.spacing)
             ) {
-                if (uses != null) CalDavUsesSection(uses, onUseCalendars, onUseTasks)
-                // A CalDAV account's calendars only while it's used for them (a tasks-only server has none)
-                val showCalendars = uses == null || (uses.hasCalendars && uses.calendarsOn)
                 // Default calendar selector
-                if (!showCalendars) {
-                    // nothing more: the switches say it all
-                } else if (calendars.isNotEmpty()) {
+                if (calendars.isNotEmpty()) {
                     DefaultCalendarSelector(
                         calendars = calendars,
                         onSetDefault = onSetDefaultCalendar,
@@ -252,13 +243,16 @@ private fun AccountHeader(
     // when isSyncing changes (LaunchedEffect re-launches on key change).
     LaunchedEffect(isSyncing) {
         if (!wasSyncing && isSyncing) {
-            // Sync just started - pick first message, then rotate
+            // Mark syncing BEFORE entering the infinite rotation loop so cancellation on completion
+            // preserves wasSyncing == true and displays the completion banner.
+            wasSyncing = true
             syncingFunMessage = AiFeedbackMessages.getRandomSyncingMessage()
             while (true) {
                 delay(4500)
                 syncingFunMessage = AiFeedbackMessages.getRandomSyncingMessage()
             }
         } else if (wasSyncing && !isSyncing) {
+            wasSyncing = false
             // Sync just completed - pick a new complete message and show for 3 seconds
             syncCompleteFunMessage = AiFeedbackMessages.getRandomSyncCompleteMessage()
             showSyncComplete = true
@@ -290,10 +284,8 @@ private fun AccountHeader(
             ) {
                 // Provider icon (Google Calendar, Outlook or the CalDAV mark) with optional warning overlay
                 Box(contentAlignment = Alignment.BottomEnd) {
-                    if (account.providerId == ProviderId.CALDAV) CalDavMark(24.dp) else Icon(
-                        painter = painterResource(
-                            if (account.providerId == ProviderId.GOOGLE) R.drawable.ic_google_calendar else R.drawable.ic_outlook
-                        ),
+                    Icon(
+                        painter = painterResource(R.drawable.ic_google_calendar),
                         contentDescription = "${account.providerId.displayName} account",
                         modifier = Modifier.size(24.dp),
                         tint = androidx.compose.ui.graphics.Color.Unspecified // Preserve original icon colors
@@ -330,11 +322,7 @@ private fun AccountHeader(
                         // Show status indicators (not the fun message - that goes below)
                         when {
                             isSyncing -> {
-                                androidx.compose.material.CircularProgressIndicator(
-                                    modifier = Modifier.size(12.dp),
-                                    color = EInkTheme.Colors.primary,
-                                    strokeWidth = 1.5.dp
-                                )
+                                EinkLoadingDotsInline(color = EInkTheme.Colors.primary)
                             }
                             needsReauth -> {
                                 Text(

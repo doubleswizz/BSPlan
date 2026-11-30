@@ -17,14 +17,17 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.Icon
 import androidx.compose.material.Text
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.runtime.Composable
@@ -43,6 +46,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -61,6 +65,7 @@ import com.bsplan.app.ui.MainScreenRequests
 import com.bsplan.app.ui.ScreenCentre
 import com.bsplan.app.ui.SnackConf
 import com.bsplan.app.ui.SnackState
+import com.bsplan.app.ui.attention.SettingsAttention
 import com.bsplan.app.ui.noRippleClickable
 import com.bsplan.app.ui.theme.EInkTheme
 import com.bsplan.app.viewmodel.EventsViewModel
@@ -94,6 +99,8 @@ fun UnifiedPlannerHeaderBar(
     onDataBackup: () -> Unit = {},
     onBooxNotesSettings: () -> Unit = {},
     onAbout: () -> Unit = {},
+    attention: SettingsAttention = SettingsAttention(),
+    isStandaloneMode: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val addEvent = { com.bsplan.app.ui.dialogs.QuickWriteUi.openForEvent(selectedDate) }
@@ -115,6 +122,8 @@ fun UnifiedPlannerHeaderBar(
             onDataBackup = onDataBackup,
             onBooxNotesSettings = onBooxNotesSettings,
             onAbout = onAbout,
+            attention = attention,
+            isStandaloneMode = isStandaloneMode,
             modifier = modifier
         )
     } else {
@@ -132,6 +141,8 @@ fun UnifiedPlannerHeaderBar(
             onDataBackup = onDataBackup,
             onBooxNotesSettings = onBooxNotesSettings,
             onAbout = onAbout,
+            attention = attention,
+            isStandaloneMode = isStandaloneMode,
             modifier = modifier
         )
     }
@@ -156,6 +167,8 @@ fun DayPlannerHeaderBar(
     onDataBackup: () -> Unit = {},
     onBooxNotesSettings: () -> Unit = {},
     onAbout: () -> Unit = {},
+    attention: SettingsAttention = SettingsAttention(),
+    isStandaloneMode: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     if (PlannerNavigationState.mode != PlannerViewMode.Day) return
@@ -315,6 +328,24 @@ fun DayPlannerHeaderBar(
                         tint = EInkTheme.Colors.primary,
                         modifier = Modifier.size(24.dp)
                     )
+                    val pendingCount = attention.count
+                    if (pendingCount > 0) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(top = 4.dp, end = 4.dp)
+                                .size(16.dp)
+                                .background(EInkTheme.Colors.primary, CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = pendingCount.toString(),
+                                color = EInkTheme.Colors.white,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -349,7 +380,9 @@ fun DayPlannerHeaderBar(
                     showSettingsMenu = false
                     onAbout()
                 },
-                onClose = { showSettingsMenu = false }
+                onClose = { showSettingsMenu = false },
+                attention = attention,
+                isStandaloneMode = isStandaloneMode
             )
         }
 
@@ -385,7 +418,10 @@ fun DayPlannerEffects(
         taskRepository.getPendingPastDueTasksFlow(todayStr)
     }.collectAsState(initial = emptyList())
 
-    LaunchedEffect(selectedDate, eventsForDay, currentTasks, pendingPastDueTasks, PlannerNavigationState.mode) {
+    val mode = PlannerNavigationState.mode
+    LaunchedEffect(selectedDate, eventsForDay, currentTasks, pendingPastDueTasks, mode) {
+        if (mode != PlannerViewMode.Day) return@LaunchedEffect
+        val previous = DayPlannerState.currentDayModel
         val model = DayPlannerState.buildModel(
             dateStr = selectedDate,
             events = eventsForDay,
@@ -393,9 +429,38 @@ fun DayPlannerEffects(
             pendingPastDueTasks = pendingPastDueTasks
         )
         DayPlannerState.currentDayModel = model
-        if (PlannerNavigationState.mode == PlannerViewMode.Day) {
+        if (PlannerNavigationState.mode == PlannerViewMode.Day && !dayModelVisuallyEqual(previous, model)) {
             DrawCanvas.forceUpdate.emit(null)
         }
+    }
+}
+
+private fun dayModelVisuallyEqual(a: DayPlannerModel?, b: DayPlannerModel): Boolean {
+    if (a == null) return false
+    if (a.dateStr != b.dateStr || a.isTuesday != b.isTuesday) return false
+    if (a.scheduleRows.size != b.scheduleRows.size ||
+        a.taskRows.size != b.taskRows.size ||
+        a.pendingTasks.size != b.pendingTasks.size
+    ) return false
+    val scheduleEqual = a.scheduleRows.indices.all { i ->
+        val sa = a.scheduleRows[i]
+        val sb = b.scheduleRows[i]
+        sa.timeText == sb.timeText &&
+            sa.title == sb.title &&
+            sa.event.colorHex == sb.event.colorHex &&
+            sa.event.isAllDay == sb.event.isAllDay
+    }
+    if (!scheduleEqual) return false
+    val tasksEqual = a.taskRows.indices.all { i ->
+        val ta = a.taskRows[i]
+        val tb = b.taskRows[i]
+        ta.title == tb.title && ta.isCompleted == tb.isCompleted && ta.task.priority == tb.task.priority
+    }
+    if (!tasksEqual) return false
+    return a.pendingTasks.indices.all { i ->
+        val pa = a.pendingTasks[i]
+        val pb = b.pendingTasks[i]
+        pa.title == pb.title && pa.dueOrDayDate == pb.dueOrDayDate && pa.priority == pb.priority
     }
 }
 
@@ -414,6 +479,8 @@ fun DayPlannerTouchOverlay(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val density = LocalDensity.current
+    val checkboxZoneWidthPx = remember(density) { with(density) { 48.dp.toPx() } }
     val scope = rememberCoroutineScope()
     val currentModelState = rememberUpdatedState(dayModel)
     val taskRepository = remember { TaskRepository(context.applicationContext) }
@@ -460,7 +527,7 @@ fun DayPlannerTouchOverlay(
                     val taskIndex = if (hasPendingEntry) rowIndex - 1 else rowIndex
                     val taskRow = model.taskRows.getOrNull(taskIndex) ?: return@plannerFingerTap
                     DrawCanvas.forceUnfreeze()
-                    val checkboxZoneRightX = midX + 80f
+                    val checkboxZoneRightX = midX + checkboxZoneWidthPx
                     if (upPos.x <= checkboxZoneRightX) {
                         // Toggle task completion directly
                         val targetTask = taskRow.task
@@ -529,9 +596,9 @@ private fun DayTaskManagePopup(
 
     // Pause raw drawing while modal popup is open
     androidx.compose.runtime.DisposableEffect(Unit) {
-        DrawCanvas.mainScreenModalVisible.value = true
+        DrawCanvas.acquireModalBlock("day_task_manage")
         onDispose {
-            DrawCanvas.mainScreenModalVisible.value = false
+            DrawCanvas.releaseModalBlock("day_task_manage")
         }
     }
 
@@ -580,9 +647,9 @@ private fun DayTaskManagePopup(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 // Complete toggle button
-                Box(
+                Row(
                     modifier = Modifier
-                        .height(42.dp)
+                        .height(44.dp)
                         .border(1.5.dp, EInkTheme.Colors.borderStrong, RoundedCornerShape(4.dp))
                         .background(
                             if (isCompleted) EInkTheme.Colors.primary else Color.White,
@@ -590,10 +657,19 @@ private fun DayTaskManagePopup(
                         )
                         .noRippleClickable { isCompleted = !isCompleted }
                         .padding(horizontal = 14.dp),
-                    contentAlignment = Alignment.Center
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    if (isCompleted) {
+                        Icon(
+                            imageVector = Icons.Default.Check,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                     Text(
-                        text = if (isCompleted) "✓ Completed" else "Mark Complete",
+                        text = if (isCompleted) "Completed" else "Mark Complete",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
                         color = if (isCompleted) Color.White else EInkTheme.Colors.primary
@@ -606,7 +682,7 @@ private fun DayTaskManagePopup(
                         val active = selectedPriority == prio
                         Box(
                             modifier = Modifier
-                                .height(42.dp)
+                                .height(44.dp)
                                 .border(1.5.dp, EInkTheme.Colors.borderStrong, RoundedCornerShape(4.dp))
                                 .background(
                                     if (active) EInkTheme.Colors.primary else Color.White,
@@ -638,10 +714,10 @@ private fun DayTaskManagePopup(
                 val tomorrowDate = remember(parsedDay) { parsedDay.plusDays(1).toString() }
                 val nextWeekDate = remember(parsedDay) { parsedDay.plusDays(7).toString() }
 
-                Box(
+                Row(
                     modifier = Modifier
                         .weight(1f)
-                        .height(42.dp)
+                        .height(44.dp)
                         .border(1.dp, EInkTheme.Colors.borderStrong, RoundedCornerShape(4.dp))
                         .noRippleClickable {
                             scope.launch(Dispatchers.IO) {
@@ -654,15 +730,23 @@ private fun DayTaskManagePopup(
                                 withContext(Dispatchers.Main) { onDismiss() }
                             }
                         },
-                    contentAlignment = Alignment.Center
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)
                 ) {
-                    Text("Move → Tomorrow", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = EInkTheme.Colors.primary)
+                    Text("Move", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = EInkTheme.Colors.primary)
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                        contentDescription = null,
+                        tint = EInkTheme.Colors.primary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text("Tomorrow", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = EInkTheme.Colors.primary)
                 }
 
-                Box(
+                Row(
                     modifier = Modifier
                         .weight(1f)
-                        .height(42.dp)
+                        .height(44.dp)
                         .border(1.dp, EInkTheme.Colors.borderStrong, RoundedCornerShape(4.dp))
                         .noRippleClickable {
                             scope.launch(Dispatchers.IO) {
@@ -675,9 +759,17 @@ private fun DayTaskManagePopup(
                                 withContext(Dispatchers.Main) { onDismiss() }
                             }
                         },
-                    contentAlignment = Alignment.Center
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)
                 ) {
-                    Text("Move → Next Week", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = EInkTheme.Colors.primary)
+                    Text("Move", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = EInkTheme.Colors.primary)
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                        contentDescription = null,
+                        tint = EInkTheme.Colors.primary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text("Next Week", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = EInkTheme.Colors.primary)
                 }
             }
 
@@ -763,9 +855,9 @@ private fun PendingTasksPopup(
     val dateFormatter = remember { DateTimeFormatter.ofPattern("EEE, MMM d", Locale.getDefault()) }
 
     androidx.compose.runtime.DisposableEffect(Unit) {
-        DrawCanvas.mainScreenModalVisible.value = true
+        DrawCanvas.acquireModalBlock("pending_tasks_popup")
         onDispose {
-            DrawCanvas.mainScreenModalVisible.value = false
+            DrawCanvas.releaseModalBlock("pending_tasks_popup")
         }
     }
 
@@ -816,7 +908,7 @@ private fun PendingTasksPopup(
 
                 Box(
                     modifier = Modifier
-                        .size(36.dp)
+                        .size(44.dp)
                         .border(1.dp, EInkTheme.Colors.borderStrong, RoundedCornerShape(4.dp))
                         .noRippleClickable { onDismiss() },
                     contentAlignment = Alignment.Center
@@ -872,19 +964,25 @@ private fun PendingTasksPopup(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            // Checkbox to mark complete immediately
+                            // Checkbox to mark complete immediately (44.dp touch target around crisp 28.dp box)
                             Box(
                                 modifier = Modifier
-                                    .size(32.dp)
-                                    .border(2.dp, Color(0xFF059669), RoundedCornerShape(5.dp))
-                                    .background(Color.White, RoundedCornerShape(5.dp))
+                                    .size(44.dp)
                                     .noRippleClickable {
                                         scope.launch(Dispatchers.IO) {
                                             taskRepository.setCompleted(item.task.id, true)
                                             MainScreenRequests.request(MainScreenRequest.ReloadTasks)
                                         }
-                                    }
-                            )
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .border(2.dp, Color(0xFF059669), RoundedCornerShape(5.dp))
+                                        .background(Color.White, RoundedCornerShape(5.dp))
+                                )
+                            }
 
                             // Task title & overdue date (tap to manage/edit)
                             Column(
@@ -929,9 +1027,9 @@ private fun PendingTasksPopup(
                             }
 
                             // Quick button to move task to Today
-                            Box(
+                            Row(
                                 modifier = Modifier
-                                    .height(38.dp)
+                                    .height(44.dp)
                                     .border(1.dp, EInkTheme.Colors.borderStrong, RoundedCornerShape(4.dp))
                                     .noRippleClickable {
                                         scope.launch(Dispatchers.IO) {
@@ -956,10 +1054,17 @@ private fun PendingTasksPopup(
                                         }
                                     }
                                     .padding(horizontal = 10.dp),
-                                contentAlignment = Alignment.Center
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                                    contentDescription = null,
+                                    tint = EInkTheme.Colors.primary,
+                                    modifier = Modifier.size(15.dp)
+                                )
                                 Text(
-                                    text = "→ Today",
+                                    text = "Today",
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = EInkTheme.Colors.primary

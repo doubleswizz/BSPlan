@@ -45,11 +45,7 @@ sealed class RecognitionAction {
 }
 
 /**
- * Dialog for AI-powered handwriting recognition.
- * Uses a two-stage AI pipeline:
- * 1. Nova 2 Lite (vision) - extracts text from handwriting image
- * 2. GPT-OSS-20B (text) - formats and enhances the extracted text
- *
+ * Dialog for on-device handwriting recognition (BOOX native MyScript engine with ML Kit fallback).
  * Optimized for e-ink display with black/white theme.
  */
 @Composable
@@ -120,13 +116,13 @@ fun HandwritingRecognitionDialog(
                             color = EInkTheme.PopupOverlay.titleColor
                         )
                         Text(
-                            "AI-powered text extraction from your handwriting",
+                            "On-device text extraction from your handwriting",
                             fontSize = EInkTheme.Typography.bodySmall,
                             color = EInkTheme.Colors.gray
                         )
                     }
                     Box(
-                        modifier = Modifier.size(40.dp).noRippleClickable { onDismiss() },
+                        modifier = Modifier.size(EInkTheme.Global.touchTarget).noRippleClickable { onDismiss() },
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(Icons.Default.Close, "Close", modifier = Modifier.size(24.dp), tint = EInkTheme.Colors.primary)

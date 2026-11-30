@@ -161,7 +161,6 @@ fun Router() {
                     val today = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
                     val targetDate = com.bsplan.app.ui.calendar.PlannerNavigationState.savedSelectedDate ?: today
                     val dayPageRepo = DayPageRepository(context)
-                    val taskRepo = TaskRepository(context)
 
                     val activeKey = if (com.bsplan.app.ui.calendar.PlannerNavigationState.mode == com.bsplan.app.ui.calendar.PlannerViewMode.Month) {
                         val nowCal = java.util.Calendar.getInstance()
@@ -173,15 +172,11 @@ fun Router() {
                     }
 
                     val memosPageId = dayPageRepo.getOrCreatePageForDate(activeKey)
-                    logRouter.i("PERF: Memos page pre-created ($activeKey): $memosPageId")
+                    logRouter.i("PERF: Active planner page pre-created ($activeKey): $memosPageId")
 
-                    val (tasks, _) = taskRepo.getOrCreateTasksForPage(targetDate, 0)
-                    val tasksPageId = tasks.firstOrNull()?.pageId
-                    logRouter.i("PERF: Tasks page pre-created: $tasksPageId")
-
-                    if (memosPageId != null && tasksPageId != null) {
-                        GlobalAppSettings.setPreloadedPageIds(activeKey, memosPageId, tasksPageId)
-                        logRouter.i("PERF: Page IDs stored in GlobalAppSettings")
+                    if (memosPageId != null) {
+                        GlobalAppSettings.setPreloadedPageIds(activeKey, memosPageId, null)
+                        logRouter.i("PERF: Preloaded page ID stored in GlobalAppSettings")
                     }
                 } catch (e: Exception) {
                     logRouter.e("PERF: Page pre-creation failed: ${e.message}")

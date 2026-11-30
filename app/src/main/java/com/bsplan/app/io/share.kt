@@ -21,23 +21,24 @@ import java.io.IOException
 
 fun shareBitmap(context: Context, bitmap: Bitmap) {
     val bmpWithBackground = createBitmap(bitmap.width, bitmap.height)
-    val canvas = Canvas(bmpWithBackground)
-    canvas.drawColor(Color.WHITE)
-    canvas.drawBitmap(bitmap, 0f, 0f, null)
-
     val cachePath = File(context.cacheDir, "images")
     Log.i(TAG, cachePath.toString())
     cachePath.mkdirs()
+    val bitmapFile = File(cachePath, "share.png")
     try {
-        val stream = FileOutputStream(File(cachePath, "share.png"))
-        bmpWithBackground.compress(Bitmap.CompressFormat.PNG, 100, stream)
-        stream.close()
+        val canvas = Canvas(bmpWithBackground)
+        canvas.drawColor(Color.WHITE)
+        canvas.drawBitmap(bitmap, 0f, 0f, null)
+        FileOutputStream(bitmapFile).use { stream ->
+            bmpWithBackground.compress(Bitmap.CompressFormat.PNG, 100, stream)
+        }
     } catch (e: IOException) {
-        e.printStackTrace()
+        Log.e(TAG, "Failed to write share bitmap", e)
         return
+    } finally {
+        bmpWithBackground.recycle()
     }
 
-    val bitmapFile = File(cachePath, "share.png")
     val contentUri = FileProvider.getUriForFile(
         context,
         "com.bsplan.app.provider", //(use your app signature + ".provider" )
@@ -79,27 +80,24 @@ fun copyBitmapToClipboard(context: Context, bitmap: Bitmap) {
 
 private fun saveBitmapToCache(context: Context, bitmap: Bitmap): Uri? {
     val bmpWithBackground = createBitmap(bitmap.width, bitmap.height)
-    val canvas = Canvas(bmpWithBackground)
-    canvas.drawColor(Color.WHITE)
-    canvas.drawBitmap(bitmap, 0f, 0f, null)
-
     val cachePath = File(context.cacheDir, "images")
     Log.i(TAG, cachePath.toString())
     cachePath.mkdirs()
+    val bitmapFile = File(cachePath, "share.png")
     try {
-        val stream =
-            FileOutputStream("$cachePath/share.png")
-        bmpWithBackground.compress(
-            Bitmap.CompressFormat.PNG,
-            100,
-            stream
-        )
-        stream.close()
+        val canvas = Canvas(bmpWithBackground)
+        canvas.drawColor(Color.WHITE)
+        canvas.drawBitmap(bitmap, 0f, 0f, null)
+        FileOutputStream(bitmapFile).use { stream ->
+            bmpWithBackground.compress(Bitmap.CompressFormat.PNG, 100, stream)
+        }
     } catch (e: IOException) {
-        e.printStackTrace()
+        Log.e(TAG, "Failed to cache clipboard bitmap", e)
+        return null
+    } finally {
+        bmpWithBackground.recycle()
     }
 
-    val bitmapFile = File(cachePath, "share.png")
     return FileProvider.getUriForFile(
         context,
         "com.bsplan.app.provider", //(use your app signature + ".provider" )

@@ -52,11 +52,16 @@ class AccountSecretStore internal constructor(
         return try {
             decryptWithKey(accountId, stored, keys.key())
         } catch (primaryError: Exception) {
-            val legacySecret = tryDecryptWithLegacyKey(accountId, stored)
-            if (legacySecret != null) {
-                // Re-encrypt under the current Keystore key so the legacy alias is no longer needed
-                save(accountId, legacySecret)
-                return legacySecret
+            synchronized(this) {
+                val latest = prefs.getString(entry(accountId), null) ?: return null
+                // Another thread may have already re-encrypted under the primary key
+                runCatching { decryptWithKey(accountId, latest, keys.key()) }.getOrNull()?.let { return it }
+                val legacySecret = tryDecryptWithLegacyKey(accountId, latest)
+                if (legacySecret != null) {
+                    // Re-encrypt under the current Keystore key so the legacy alias is no longer needed
+                    save(accountId, legacySecret)
+                    return legacySecret
+                }
             }
             Log.w(TAG, "Account secret unreadable for $accountId: ${primaryError.javaClass.simpleName}")
             null
@@ -110,7 +115,7 @@ class AccountSecretStore internal constructor(
         }
 
         /** The app's key, made on first use; it never leaves the Keystore. */
-        private fun keystoreKey(): SecretKey {
+        private fun keystoreKey(): SecretKey = synchronized(this) {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
             (keyStore.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
             val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
@@ -121,7 +126,7 @@ class AccountSecretStore internal constructor(
                     .setKeySize(256)
                     .build()
             )
-            return generator.generateKey()
+            generator.generateKey()
         }
     }
 }

@@ -3,10 +3,6 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"/>
-    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"/>
-    <!-- Boox Notes integration: reads the notes Boox Notes keeps in shared storage -->
-    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
-        tools:ignore="ScopedStorage"/>
 
     <!-- Google Calendar Sync -->
     <uses-permission android:name="android.permission.INTERNET"/>
@@ -30,14 +26,14 @@
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" tools:node="remove" />
     <uses-permission android:name="android.permission.DUMP" tools:node="remove" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" tools:node="remove" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" tools:node="remove" />
     <uses-permission android:name="android.permission.BLUETOOTH" tools:node="remove" />
     <uses-permission android:name="android.permission.NFC" tools:node="remove" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" tools:node="remove" />
 
-    <!-- largeHeap (Oct 2026): the Go 6 caps the Java heap at 128 MB without it (256 MB with it);
-         idle OCR needs 100 MB free and stalled after two pages per launch -->
     <queries>
-        <package android:name="com.onyx.android.note" />
+        <!-- BOOX firmware's native MyScript handwriting service (BooxHandwritingReader) -->
+        <package android:name="com.onyx.android.ksync" />
         <!-- Google sign-in checks the Play Store and Play services before it starts. Some BOOX
              firmware (Go 10.3, Android 15) does not make the Play Store visible to all apps, so
              without these the check fails and sign-in returns 12500 at once (Oct 2026) -->
@@ -64,13 +60,12 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.Inka"
-        android:requestLegacyExternalStorage="true"
         android:enableOnBackInvokedCallback="false"
         tools:targetApi="33">
 
         <activity
             android:name=".MainActivity"
-            android:configChanges="orientation|screenSize"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density"
             android:screenOrientation="portrait"
             android:exported="true"
             android:theme="@style/Theme.Inka"
@@ -78,14 +73,6 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-
-                <data android:scheme="bsplan" />
             </intent-filter>
         </activity>
 
@@ -125,25 +112,23 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
-        <!-- MSAL BrowserTabActivity for Outlook OAuth redirect handling -->
-        <activity
-            android:name="com.microsoft.identity.client.BrowserTabActivity"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data
-                    android:host="auth"
-                    android:scheme="msal723224a4-8f7d-4eb7-84d8-f0d38b470ba2" />
-            </intent-filter>
-        </activity>
+        <!-- Custom WorkManager initializer so BSPlanApp remaps legacy com.boox.day.* worker names -->
+        <provider
+            android:name="androidx.startup.InitializationProvider"
+            android:authorities="${applicationId}.androidx-startup"
+            android:exported="false"
+            tools:node="merge">
+            <meta-data
+                android:name="androidx.work.WorkManagerInitializer"
+                android:value="androidx.startup"
+                tools:node="remove" />
+        </provider>
 
         <!-- Boot receiver to reschedule notifications after device restart -->
         <receiver
             android:name=".notifications.BootReceiver"
             android:enabled="true"
-            android:exported="true">
+            android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
@@ -165,7 +150,7 @@
         <receiver
             android:name=".notifications.TimeZoneChangeReceiver"
             android:enabled="true"
-            android:exported="true">
+            android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.TIMEZONE_CHANGED" />
             </intent-filter>

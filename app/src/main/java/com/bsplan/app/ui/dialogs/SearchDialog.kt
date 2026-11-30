@@ -150,6 +150,9 @@ fun SearchDialog(
                 ocrRepository.searchByType(query, OcrSource.MEMO, limit = 30).forEach { r ->
                     addResult(r.copy(score = 1.0), "${r.sourceType}_${r.pageId}")
                 }
+                ocrRepository.searchByType(query, OcrSource.TEXT_ANNOTATION, limit = 30).forEach { r ->
+                    addResult(r.copy(score = 1.0), "${r.sourceType}_${r.pageId}")
+                }
             } catch (_: Exception) {}
 
             // TIER 3: partial matches, shown last with the "Partial match" label
@@ -408,11 +411,7 @@ private fun SearchInputField(
         // Status / clear
         when {
             isSearching -> {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(20.dp),
-                    strokeWidth = 2.dp,
-                    color = EInkTheme.Colors.darkGray
-                )
+                com.bsplan.app.ui.components.EinkLoadingDotsInline(color = EInkTheme.Colors.darkGray)
             }
             query.isNotEmpty() -> {
                 Icon(

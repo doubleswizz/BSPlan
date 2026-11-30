@@ -4,7 +4,6 @@ import android.content.Context
 import com.bsplan.app.data.db.TaskSyncProvider
 import com.bsplan.app.data.model.ConnectedAccount
 import com.bsplan.app.data.model.serviceName
-import com.bsplan.app.tasksync.caldav.CalDavTasksProvider
 import com.bsplan.app.tasksync.google.GoogleTasksProvider
 
 /**
@@ -42,7 +41,7 @@ internal data class TaskSyncTarget(
     /** Throws [TaskSyncServiceException.SignInNeeded] when a CalDAV account's password can't be read. */
     suspend fun service(context: Context): TaskSyncService =
         if (isGoogle) GoogleTasksProvider.create(context, accountEmail)
-        else CalDavTasksProvider.create(context, checkNotNull(accountId) { "A CalDAV target has an account" })
+        else throw TaskSyncServiceException.SignInNeeded(IllegalStateException("CalDAV task sync has been removed"))
 
     companion object {
         const val GOOGLE_TASKS_NAME = "Google Tasks"

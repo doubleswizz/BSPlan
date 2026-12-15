@@ -127,6 +127,8 @@ class MultiAccountSyncViewModel(
         /** Aggregate sync progress across all accounts (driven by the most active account) */
         val syncProgress: SyncProgress? = null,
         val syncResults: Map<String, SyncResult> = emptyMap(),
+        /** Per-account history can outlive a request. The banner only describes this run. */
+        val completedSync: List<SyncResult> = emptyList(),
         val syncRevision: Int = 0,
         val error: String? = null,
         val errorDismissible: Boolean = true,
@@ -186,7 +188,9 @@ class MultiAccountSyncViewModel(
          * True if the account needs re-authentication.
          * This happens when token refresh fails.
          */
-        val needsReauth: Boolean = false
+        val needsReauth: Boolean = false,
+        // Only a completed, conflict-free sync can show a temporary checkmark.
+        val syncSucceeded: Boolean = false
     ) {
         /**
          * Count of enabled calendars.
@@ -406,7 +410,7 @@ class MultiAccountSyncViewModel(
     fun removeAccount(accountId: String) {
         viewModelScope.launch {
             try {
-                updateAccount(accountId) { it.copy(isSyncing = true) }
+                updateAccount(accountId) { it.copy(isSyncing = true, syncSucceeded = false) }
 
                 val result = syncManager.removeAccount(accountId)
 
@@ -640,7 +644,7 @@ class MultiAccountSyncViewModel(
     ): Map<String, SyncResult> {
         return try {
             _uiState.update { state ->
-                state.mapAccounts { it.copy(isSyncing = true, syncProgress = null, error = null) }.copy(
+                state.mapAccounts { it.copy(isSyncing = true, syncSucceeded = false, syncProgress = null, error = null) }.copy(
                     isSyncing = true,
                     syncProgress = SyncProgress(SyncPhase.FETCHING),
                     error = null
@@ -664,6 +668,7 @@ class MultiAccountSyncViewModel(
                     acc.copy(
                         isSyncing = false,
                         syncProgress = null,
+                        syncSucceeded = result is SyncResult.Success && !result.hasConflicts,
                         lastSyncMessage = result?.getDisplayMessage(),
                         needsReauth = needsReauth,
                         error = if (result?.isError() == true && !needsReauth) result.getDisplayMessage() else null
@@ -672,6 +677,7 @@ class MultiAccountSyncViewModel(
                     isSyncing = false,
                     syncProgress = null,
                     syncResults = results,
+                    completedSync = results.values.toList(),
                     syncRevision = state.syncRevision + 1
                 )
             }
@@ -684,6 +690,8 @@ class MultiAccountSyncViewModel(
                 state.mapAccounts { it.copy(isSyncing = false, syncProgress = null) }.copy(
                     isSyncing = false,
                     syncProgress = null,
+                    syncResults = emptyMap(),
+                    completedSync = emptyList(),
                     error = "Sync failed: ${e.message}",
                     syncRevision = state.syncRevision + 1
                 )
@@ -701,7 +709,7 @@ class MultiAccountSyncViewModel(
                 // Set GLOBAL isSyncing to true so SyncStatusBanner shows feedback messages
                 // This is critical for first-time account sync after sign-in
                 _uiState.update { it.copy(isSyncing = true, syncProgress = SyncProgress(SyncPhase.FETCHING), error = null) }
-                updateAccount(accountId) { it.copy(isSyncing = true, syncProgress = null, error = null, needsReauth = false) }
+                updateAccount(accountId) { it.copy(isSyncing = true, syncSucceeded = false, syncProgress = null, error = null, needsReauth = false) }
 
                 val (startDate, endDate) = syncWindowPlanner.defaultWindow()
 
@@ -719,6 +727,7 @@ class MultiAccountSyncViewModel(
                     it.copy(
                         isSyncing = false,
                         syncProgress = null,
+                        syncSucceeded = result is SyncResult.Success && !result.hasConflicts,
                         lastSyncMessage = result.getDisplayMessage(),
                         needsReauth = needsReauth,
                         error = if (result.isError() && !needsReauth) result.getDisplayMessage() else null
@@ -731,6 +740,7 @@ class MultiAccountSyncViewModel(
                         isSyncing = false,
                         syncProgress = null,
                         syncResults = state.syncResults + (accountId to result),
+                        completedSync = listOf(result),
                         syncRevision = state.syncRevision + 1
                     )
                 }
@@ -751,7 +761,15 @@ class MultiAccountSyncViewModel(
                     )
                 }
                 // Clear GLOBAL isSyncing state on error too
-                _uiState.update { it.copy(isSyncing = false, syncProgress = null, syncRevision = it.syncRevision + 1) }
+                _uiState.update { state ->
+                    state.copy(
+                        isSyncing = false,
+                        syncProgress = null,
+                        syncResults = state.syncResults - accountId,
+                        completedSync = emptyList(),
+                        syncRevision = state.syncRevision + 1
+                    )
+                }
             }
         }
     }

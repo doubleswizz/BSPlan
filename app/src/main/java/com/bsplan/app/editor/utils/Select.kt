@@ -44,9 +44,10 @@ fun selectStrokesFromPath(strokes: List<Stroke>, path: Path): List<Stroke> {
     translatedPath.offset(0f, -bounds.top)
     val region = pathToRegion(translatedPath)
 
-    return strokes.filter {
-        strokeBounds(it).intersect(bounds)
-    }.filter { it.points.any { region.contains(it.x.toInt(), (it.y - bounds.top).toInt()) } }
+    return strokes.filter { stroke ->
+        stroke.boundsIntersect(bounds) &&
+            stroke.points.any { region.contains(it.x.toInt(), (it.y - bounds.top).toInt()) }
+    }
 }
 
 fun selectImagesFromPath(images: List<Image>, path: Path): List<Image> {

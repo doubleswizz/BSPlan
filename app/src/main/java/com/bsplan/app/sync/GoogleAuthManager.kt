@@ -14,6 +14,9 @@ import com.google.api.services.calendar.CalendarScopes
 import com.google.api.services.drive.DriveScopes
 import com.bsplan.app.security.LazyEncryptedPrefs
 import android.util.Log
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 
@@ -32,6 +35,11 @@ class GoogleAuthManager(private val context: Context) {
         private const val TAG = "GoogleAuthManager"
         private const val PREFS_NAME = "bsplan_google_auth"
         private const val LEGACY_PREFS_NAME = "boox_day_google_auth"
+
+        // Calendar and backup flows can sign in through separate manager instances.
+        // Share only a change counter so auto-sync wakes when sign-in or sync toggle changes.
+        private val autoSyncRevision = MutableStateFlow(0L)
+        internal val autoSyncChanges = autoSyncRevision.asStateFlow()
 
         /** Keys tied to the Google account itself, cleared when its access is withdrawn. */
         private val SIGN_IN_KEYS = listOf(
@@ -170,9 +178,10 @@ class GoogleAuthManager(private val context: Context) {
      * Set selected account after OAuth sign-in
      */
     fun setSelectedAccount(account: GoogleSignInAccount) {
+        autoSyncRevision.update { it + 1 }
         val accountName = account.email ?: return
         editPrefs { putString("selected_account", accountName) }
-        Log.i(TAG, "Account selected: $accountName")
+        Log.i(TAG, "Account selected")
     }
 
     /**
@@ -300,6 +309,7 @@ class GoogleAuthManager(private val context: Context) {
 
     fun setSyncEnabled(enabled: Boolean) {
         editPrefs { putBoolean("sync_enabled", enabled) }
+        autoSyncRevision.update { it + 1 }
         Log.d(TAG, "Sync enabled: $enabled")
     }
 

@@ -14,6 +14,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.bsplan.app.data.datastore.AppSettings
 import com.bsplan.app.data.datastore.GlobalAppSettings
 import com.bsplan.app.notifications.NotificationChannelManager
 import com.bsplan.app.notifications.NotificationPermissionHelper
@@ -98,18 +99,22 @@ fun rememberSettingsAttention(accountsToReconnect: Int): SettingsAttention {
     val settings = GlobalAppSettings.current
     // Task Sync's needs change with its runs, also while BSPlan stays in front
     val taskSyncStatus by com.bsplan.app.tasksync.TaskSync.statusChanges.collectAsState()
-    var attention by remember { mutableStateOf(SettingsAttention()) }
+    var attention by remember { mutableStateOf(lastAttention) }
     LaunchedEffect(settings, accountsToReconnect, resumes, taskSyncStatus) {
         val computed = withContext(Dispatchers.IO) {
-            SettingsAttention(SettingsAttentionRules.items(inputsFor(context, accountsToReconnect)))
+            SettingsAttention(SettingsAttentionRules.items(inputsFor(context.applicationContext, settings, accountsToReconnect)))
         }
+        lastAttention = computed
         attention = computed
     }
     return attention
 }
 
-private fun inputsFor(context: Context, accountsToReconnect: Int): AttentionInputs {
-    val settings = GlobalAppSettings.current
+/** The last list read, so a screen built again starts from it instead of from "nothing needs you". */
+@Volatile
+private var lastAttention = SettingsAttention()
+
+private fun inputsFor(context: Context, settings: AppSettings, accountsToReconnect: Int): AttentionInputs {
     val tasksOn = settings.taskNotificationsEnabled
     val eventsOn = settings.eventNotificationsEnabled
     val remindersOn = tasksOn || eventsOn

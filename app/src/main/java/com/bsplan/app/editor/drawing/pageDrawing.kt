@@ -26,10 +26,10 @@ import com.bsplan.app.data.db.getBackgroundType
 import com.bsplan.app.data.model.BackgroundType
 import com.bsplan.app.editor.DrawCanvas
 import com.bsplan.app.editor.PageView
+import com.bsplan.app.editor.utils.boundsIntersect
 import com.bsplan.app.editor.utils.getDominantRowIndex
 import com.bsplan.app.editor.utils.imageBounds
 import com.bsplan.app.editor.utils.plus
-import com.bsplan.app.editor.utils.strokeBounds
 import com.bsplan.app.io.uriToBitmap
 import com.bsplan.app.ui.showHint
 import com.bsplan.app.utils.TaggedLog
@@ -514,11 +514,11 @@ fun drawOnCanvasFromPage(
                 0xFFB8B8B8.toInt()  // EInkTheme.TasksTab.completedStrokeColor (Colors.lightGray)
             } else null
 
+            // Against integer clip edges this is equivalent to rounding each stroke outwards
+            // before intersecting. Keep the page snapshot and its original paint order.
+            val inkArea = RectF(pageArea)
             page.strokes.forEach { stroke ->
-                if (ignoredStrokeIds.contains(stroke.id)) return@forEach
-                val bounds = strokeBounds(stroke)
-                // if stroke is not inside page section
-                if (!bounds.toRect().intersect(pageArea)) return@forEach
+                if (!stroke.boundsIntersect(inkArea) || ignoredStrokeIds.contains(stroke.id)) return@forEach
 
                 val override = if (completedColor != null) {
                     // Rows on screen (more in full screen, Oct 2026): the canvas height ÷ 10 in the normal view

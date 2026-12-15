@@ -220,14 +220,37 @@ interface CalendarEventDao {
      * First and last day of every event overlapping [firstDay]..[lastDay], filtered to enabled
      * calendars. Same join and day condition as getByDayIdFiltered, for badge/grid consistency
      * (EventBadgeDays.kt expands them into days).
+     *
+     * SQLite can favour the leading DISTINCT column for the range scan. Prefer the
+     * nearer end of the stored dates, so recent months skip old events and early
+     * months skip later ones. The separate MIN and MAX are two index lookups.
      */
+    suspend fun getDaySpansFiltered(firstDay: String, lastDay: String): List<EventDaySpan> =
+        if (nearerFirstEvent(firstDay, lastDay)) spansByStart(firstDay, lastDay)
+        else spansByEnd(firstDay, lastDay)
+
+    @Query("""
+        SELECT COALESCE(
+            julianday(:lastDay) - julianday((SELECT MIN(dayId) FROM calendar_events)) <=
+            julianday((SELECT MAX(dayId) FROM calendar_events)) - julianday(:firstDay), 1)
+    """)
+    suspend fun nearerFirstEvent(firstDay: String, lastDay: String): Boolean
+
     @Query("""
         SELECT DISTINCT ce.dayId, ce.endDayId, ce.providerId FROM calendar_events ce
         INNER JOIN calendar_selections cs
             ON ce.accountId = cs.accountId AND ce.calendarId = cs.calendarId
         WHERE ce.dayId <= :lastDay AND ce.endDayId >= :firstDay AND cs.isFetchEnabled = 1
     """)
-    suspend fun getDaySpansFiltered(firstDay: String, lastDay: String): List<EventDaySpan>
+    suspend fun spansByStart(firstDay: String, lastDay: String): List<EventDaySpan>
+
+    @Query("""
+        SELECT DISTINCT ce.endDayId, ce.dayId, ce.providerId FROM calendar_events ce
+        INNER JOIN calendar_selections cs
+            ON ce.accountId = cs.accountId AND ce.calendarId = cs.calendarId
+        WHERE ce.dayId <= :lastDay AND ce.endDayId >= :firstDay AND cs.isFetchEnabled = 1
+    """)
+    suspend fun spansByEnd(firstDay: String, lastDay: String): List<EventDaySpan>
 
     /**
      * Delete cloud events with empty accountId (legacy sync artifacts).

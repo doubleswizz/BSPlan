@@ -53,14 +53,17 @@ fun uriToBitmap(context: Context, uri: Uri): Bitmap? {
         val options = BitmapFactory.Options().apply {
             inJustDecodeBounds = true
         }
-        resolver.openInputStream(resolvedUri)?.use { inputStream ->
-            BitmapFactory.decodeStream(inputStream, null, options)
-        } ?: run {
+        val boundsStream = resolver.openInputStream(resolvedUri)
+        if (boundsStream == null) {
             Log.e(TAG, "uriToBitmap: Failed to open stream for $resolvedUri")
             return null
         }
+        // A bounds-only decode returns null even on success; dimensions are populated in options.
+        boundsStream.use { inputStream ->
+            BitmapFactory.decodeStream(inputStream, null, options)
+        }
 
-        if (options.outWidth == -1 || options.outHeight == -1) {
+        if (options.outWidth <= 0 || options.outHeight <= 0) {
             Log.e(TAG, "uriToBitmap: Failed to decode bounds for $resolvedUri")
             return null
         }

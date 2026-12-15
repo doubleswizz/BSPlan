@@ -1212,6 +1212,13 @@ class DrawCanvas(
         }
     }
 
+    private data class ToolStyle(
+        val mode: Mode,
+        val pen: Pen,
+        val setting: com.bsplan.app.editor.utils.PenSetting?,
+        val eraser: Eraser
+    )
+
     private lateinit var touchHelper: TouchHelper
     private var androidPenBackend = false
     private val softEraserTrail: Boolean
@@ -1995,23 +2002,30 @@ class DrawCanvas(
             }
         }
 
-        // observe pen and stroke size
+        // A single tap can set both mode and pen. Observe one immutable style per snapshot.
         observerScope!!.launch {
-            snapshotFlow { state.pen }.drop(1).collect {
+            snapshotFlow {
+                val mode = getActualState().mode
+                val pen = state.pen
+                // Erase and Select use their own widths and colours. Read the latest pen
+                // setting on return to Draw or Line. The pen's eraser end matters in every mode.
+                val setting = when (mode) {
+                    Mode.Draw, Mode.Line -> state.penSettings[pen.penName]?.copy()
+                    Mode.Erase, Mode.Select -> null
+                }
+                ToolStyle(mode, pen, setting, state.eraser)
+            }.drop(1).collect {
                 updatePenAndStroke()
-                refreshUiSuspend()
-            }
-        }
-        observerScope!!.launch {
-            snapshotFlow { state.penSettings.toMap() }.drop(1).collect {
-                updatePenAndStroke()
-                refreshUiSuspend()
-            }
-        }
-        observerScope!!.launch {
-            snapshotFlow { state.eraser }.drop(1).collect {
-                updatePenAndStroke()
-                refreshUiSuspend()
+                // A focusable tool menu still covers the page during a pick. Focus return
+                // already posts the full page. Keep the normal refresh for direct switches,
+                // unfinished ink, selections and pages still being set up.
+                val coveredAndClean = !hasWindowFocus() && rawDrawingOpened && !androidPenBackend &&
+                    !page.isLoadRedrawPending && PageDataManager.isPageLoaded(page.currentPageId) &&
+                    !surfaceStale && !stylusContact.isActive &&
+                    !drawingInProgress.isLocked && !state.selectionState.isNonEmpty() &&
+                    state.selectionState.firstPageCut == null
+                if (!coveredAndClean) refreshUiSuspend()
+                tryActivateDeferredStartupRawDrawing("toolChanged")
             }
         }
 
@@ -2082,14 +2096,7 @@ class DrawCanvas(
             }
         }
 
-        // observe mode
-        observerScope!!.launch {
-            snapshotFlow { getActualState().mode }.drop(1).collect {
-                updatePenAndStroke()
-                refreshUiSuspend()
-                tryActivateDeferredStartupRawDrawing("modeChanged")
-            }
-        }
+        // Mode changes are observed together with pen, penSettings, and eraser in ToolStyle above.
 
         // TAB-BASED FIX: Observe active TAB (not pageId) to enable/disable TouchHelper
         // This fixes the race condition where rapid day switching caused stylus input loss.
@@ -2105,7 +2112,7 @@ class DrawCanvas(
         val previousWasMemos = lastActiveCanvasWasMemos
         val switchingWhileLoading = surfaceReady && rawDrawingOpened && previousWasMemos != null &&
             previousWasMemos != isMemosCanvas && memoModeChanged.value == isMemosCanvas &&
-            page.loadState == PageView.LoadState.Loading
+            page.isLoadRedrawPending
         val tabStart = if (switchingWhileLoading) CoroutineStart.UNDISPATCHED else CoroutineStart.DEFAULT
         observerScope!!.launch(start = tabStart) {
             memoModeChanged.collect { isMemosModeActive ->
@@ -2317,8 +2324,8 @@ class DrawCanvas(
             // CROSS-DAY UNDO FIX (A1, Oct 2026): if the day/page changed within the commit delay,
             // the batch still holds strokes drawn on the previous page. Only strokes on the current
             // page may enter this page's undo history; the rest are dropped with the batch.
-            val strokeIdsOnPage = page.strokes.mapTo(HashSet()) { it.id }
-            val batchOnPage = strokeHistoryBatch.filter { it in strokeIdsOnPage }
+            // Look up just this batch in the current page's index, keeping its original order.
+            val batchOnPage = page.getStrokes(strokeHistoryBatch).mapNotNull { it?.id }
             if (batchOnPage.isNotEmpty()) {
                 history.addOperationsToHistory(
                     operations = listOf(

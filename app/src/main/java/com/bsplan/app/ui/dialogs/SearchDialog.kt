@@ -159,22 +159,17 @@ fun SearchDialog(
             eventAndTaskHits.filter { it.second.score < 1.0 }.forEach { (key, r) -> addResult(r, key) }
 
             // Sort: Tier 1 (2.0) → Tier 2 (1.0) → Tier 3 (0.5), then by date
+            // Keep all collected hits; cap to SEARCH_RESULTS_SHOWN AFTER source filtering so
+            // one source's hits never crowd out another source under its own filter tab.
             collected.sortedWith(compareByDescending<UnifiedOcrSearchResult> { it.score }
                 .thenByDescending { it.sourceDate ?: "" })
-                .take(50)
         }
         isSearching = false
     }
 
     // Client-side filter: allResults always has everything, filteredResults is what we display
     val filteredResults = remember(allResults, selectedFilter) {
-        if (selectedFilter == null) allResults
-        else allResults.filter { r ->
-            when (selectedFilter) {
-                "EVENTS" -> r.sourceType == "CALENDAR_EVENT" || r.sourceType == "LOCAL_EVENT"
-                else -> r.sourceType == selectedFilter
-            }
-        }
+        shownSearchResults(allResults, selectedFilter)
     }
 
     // Anchor to top so the dialog doesn't shift when the virtual keyboard appears.
@@ -705,6 +700,24 @@ private fun stripFtsMarkup(text: String): String =
 private fun formatDomain(domain: String?): String? = when {
     domain == null || domain == "MISC" -> null
     else -> domain.replace("_", " ")
+}
+
+/** Most results the list shows at once. */
+internal const val SEARCH_RESULTS_SHOWN = 50
+
+/**
+ * The results the list shows: those of the picked source ([filter] null = all), then the first
+ * [SEARCH_RESULTS_SHOWN]. The filter comes first, so a source's own results are never pushed out
+ * by other sources' better hits.
+ */
+internal fun shownSearchResults(all: List<UnifiedOcrSearchResult>, filter: String?): List<UnifiedOcrSearchResult> {
+    val ofSource = if (filter == null) all else all.filter { r ->
+        when (filter) {
+            "EVENTS" -> r.sourceType == "CALENDAR_EVENT" || r.sourceType == "LOCAL_EVENT"
+            else -> r.sourceType == filter
+        }
+    }
+    return ofSource.take(SEARCH_RESULTS_SHOWN)
 }
 
 /**

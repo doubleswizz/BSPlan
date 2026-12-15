@@ -337,18 +337,31 @@ class SelectionState {
                 offsetStroke(it, offset = offset.toOffset())
             }
 
-            if (placementMode == PlacementMode.Move)
-                page.removeStrokes(selectedStrokesCopy.map { it.id })
-
-            page.addStrokes(displacedStrokes)
-
-
-            if (offset.x != 0 || offset.y != 0 || placementMode == PlacementMode.Paste) {
-                // A displacement happened or this is a paste commit - create history for this
-                operationList += Operation.DeleteStroke(displacedStrokes.map { it.id })
-                // in case we are on a move operation, this history point re-adds the original strokes
+            // A move is ONE save: as a delete and then an insert, a crash or a failed
+            // insert between the two left the moved ink in neither place. Undo is one save too.
+            val pageId = page.currentPageId
+            val moveInOneSave = placementMode == PlacementMode.Move &&
+                displacedStrokes.all { it.pageId == pageId }
+            val moved = offset.x != 0 || offset.y != 0
+            if (moveInOneSave) {
+                // Put down where it was picked up: nothing to save
+                if (moved) page.replaceStrokes(selectedStrokesCopy.map { it.id }, displacedStrokes)
+            } else {
                 if (placementMode == PlacementMode.Move)
-                    operationList += Operation.AddStroke(selectedStrokesCopy)
+                    page.removeStrokes(selectedStrokesCopy.map { it.id })
+                page.addStrokes(displacedStrokes)
+            }
+
+            if (moved || placementMode == PlacementMode.Paste) {
+                // A displacement happened or this is a paste commit - create history for this
+                if (moveInOneSave) {
+                    operationList += Operation.ReplaceStrokes(pageId, remove = displacedStrokes, add = selectedStrokesCopy)
+                } else {
+                    operationList += Operation.DeleteStroke(displacedStrokes.map { it.id })
+                    // in case we are on a move operation, this history point re-adds the original strokes
+                    if (placementMode == PlacementMode.Move)
+                        operationList += Operation.AddStroke(selectedStrokesCopy)
+                }
             }
         }
         if (!selectedImagesCopy.isNullOrEmpty()) {

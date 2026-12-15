@@ -100,7 +100,8 @@ fun AccountCalendarList(
     onReauth: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
     // Legacy parameter name for backward compatibility - maps to onDisconnectAccount
-    onRemoveAccount: (() -> Unit)? = null
+    onRemoveAccount: (() -> Unit)? = null,
+    syncSucceeded: Boolean = false
 ) {
     // Use legacy parameter if provided, otherwise use new parameter
     val handleDisconnect = onRemoveAccount ?: onDisconnectAccount
@@ -125,6 +126,7 @@ fun AccountCalendarList(
             onDisconnectAccount = handleDisconnect,
             calendarCount = calendars.size,
             isSyncing = isSyncing,
+            syncSucceeded = syncSucceeded,
             syncProgress = syncProgress,
             needsReauth = needsReauth,
             error = error,
@@ -221,6 +223,7 @@ private fun AccountHeader(
     onDisconnectAccount: () -> Unit,
     calendarCount: Int = 0,
     isSyncing: Boolean = false,
+    syncSucceeded: Boolean,
     syncProgress: com.bsplan.app.sync.MultiAccountSyncViewModel.SyncProgress? = null,
     needsReauth: Boolean = false,
     error: String? = null,
@@ -229,37 +232,25 @@ private fun AccountHeader(
 ) {
     var showDisconnectConfirmation by remember { mutableStateOf(false) }
 
-    // Fun messages - stored as state so they can be refreshed each sync cycle
-    var syncingFunMessage by remember { mutableStateOf(AiFeedbackMessages.getRandomSyncingMessage()) }
-    var syncCompleteFunMessage by remember { mutableStateOf(AiFeedbackMessages.getRandomSyncCompleteMessage()) }
+    var syncingFunMessage by remember(account.id, isSyncing) {
+        mutableStateOf(AiFeedbackMessages.getRandomSyncingMessage())
+    }
+    var completionMessage by remember(account.id) { mutableStateOf<String?>(null) }
+    val confirmation = completionMessage.takeIf { syncSucceeded && !needsReauth && error == null }
 
-    // Track sync completion to show success message for 2 seconds
-    var showSyncComplete by remember { mutableStateOf(false) }
-    var wasSyncing by remember { mutableStateOf(false) }
-
-    // Detect sync state changes and rotate messages every 4.5 seconds
-    // BUG FIX: Previously, LaunchedEffect only fired once on state change, picking one
-    // message for the entire sync duration. Now uses a while loop that auto-cancels
-    // when isSyncing changes (LaunchedEffect re-launches on key change).
-    LaunchedEffect(isSyncing) {
-        if (!wasSyncing && isSyncing) {
-            // Mark syncing BEFORE entering the infinite rotation loop so cancellation on completion
-            // preserves wasSyncing == true and displays the completion banner.
-            wasSyncing = true
-            syncingFunMessage = AiFeedbackMessages.getRandomSyncingMessage()
+    LaunchedEffect(account.id, isSyncing) {
+        if (isSyncing) {
+            // Prepare the next line before the loop. Finishing a sync cancels this effect,
+            // so the same space can show the result immediately without collapsing first.
+            completionMessage = AiFeedbackMessages.getRandomSyncCompleteMessage()
             while (true) {
                 delay(4500)
                 syncingFunMessage = AiFeedbackMessages.getRandomSyncingMessage()
             }
-        } else if (wasSyncing && !isSyncing) {
-            wasSyncing = false
-            // Sync just completed - pick a new complete message and show for 3 seconds
-            syncCompleteFunMessage = AiFeedbackMessages.getRandomSyncCompleteMessage()
-            showSyncComplete = true
-            delay(3000)
-            showSyncComplete = false
+        } else {
+            if (confirmation != null) delay(3000)
+            completionMessage = null
         }
-        wasSyncing = isSyncing
     }
 
     // Wrap in Column to allow full-width syncing message below the header row
@@ -453,73 +444,69 @@ private fun AccountHeader(
         }
         } // End main header Row
 
-        // Fixed-height message area - prevents vertical shifting when messages appear/disappear
-        // Always reserves space; content shown only when syncing or just completed
-        // Height increased to 48dp to fit fun message + phase progress line
-        Box(
+        // Message area (48dp fits fun message + phase progress line), shown only while syncing or just completed.
+        if (isSyncing || confirmation != null) Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(48.dp)  // Fixed height for message + phase row
                 .padding(top = 6.dp),
             contentAlignment = Alignment.CenterStart
         ) {
-            if (isSyncing || showSyncComplete) {
-                if (isSyncing) {
-                    // Syncing state - fun message + phase progress
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(EInkTheme.Global.spacingSmall),
-                        verticalAlignment = Alignment.Top
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Refresh,
-                            contentDescription = null,
-                            tint = EInkTheme.Colors.darkGray,
-                            modifier = Modifier
-                                .size(18.dp)
-                                .padding(top = 2.dp)
-                        )
-                        Column {
-                            // Line 1: Rotating fun message
-                            Text(
-                                text = syncingFunMessage,
-                                fontSize = EInkTheme.Typography.bodyMedium,
-                                color = EInkTheme.Colors.darkGray,
-                                maxLines = 1
-                            )
-                            // Line 2: Phase progress
-                            Text(
-                                text = when (syncProgress?.phase) {
-                                    com.bsplan.app.sync.MultiAccountSyncViewModel.SyncPhase.INDEXING ->
-                                        "Indexing ${syncProgress.current} of ${syncProgress.total} events"
-                                    com.bsplan.app.sync.MultiAccountSyncViewModel.SyncPhase.FETCHING ->
-                                        "Fetching events..."
-                                    null -> "Fetching events..."
-                                },
-                                fontSize = EInkTheme.Typography.bodySmall,
-                                color = EInkTheme.Colors.gray,
-                                maxLines = 1
-                            )
-                        }
-                    }
-                } else {
-                    // Sync complete state - checkmark icon
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(EInkTheme.Global.spacingSmall),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.CheckCircle,
-                            contentDescription = null,
-                            tint = EInkTheme.Colors.primary,
-                            modifier = Modifier.size(18.dp)
-                        )
+            if (isSyncing) {
+                // Syncing state - fun message + phase progress
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(EInkTheme.Global.spacingSmall),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Refresh,
+                        contentDescription = null,
+                        tint = EInkTheme.Colors.darkGray,
+                        modifier = Modifier
+                            .size(18.dp)
+                            .padding(top = 2.dp)
+                    )
+                    Column {
+                        // Line 1: Rotating fun message
                         Text(
-                            text = syncCompleteFunMessage,
+                            text = syncingFunMessage,
                             fontSize = EInkTheme.Typography.bodyMedium,
-                            color = EInkTheme.Colors.primary,
+                            color = EInkTheme.Colors.darkGray,
+                            maxLines = 1
+                        )
+                        // Line 2: Phase progress
+                        Text(
+                            text = when (syncProgress?.phase) {
+                                com.bsplan.app.sync.MultiAccountSyncViewModel.SyncPhase.INDEXING ->
+                                    "Indexing ${syncProgress.current} of ${syncProgress.total} events"
+                                com.bsplan.app.sync.MultiAccountSyncViewModel.SyncPhase.FETCHING ->
+                                    "Fetching events..."
+                                null -> "Fetching events..."
+                            },
+                            fontSize = EInkTheme.Typography.bodySmall,
+                            color = EInkTheme.Colors.gray,
                             maxLines = 1
                         )
                     }
+                }
+            } else if (confirmation != null) {
+                // Sync complete state - checkmark icon
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(EInkTheme.Global.spacingSmall),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.CheckCircle,
+                        contentDescription = null,
+                        tint = EInkTheme.Colors.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = confirmation,
+                        fontSize = EInkTheme.Typography.bodyMedium,
+                        color = EInkTheme.Colors.primary,
+                        maxLines = 1
+                    )
                 }
             }
         }

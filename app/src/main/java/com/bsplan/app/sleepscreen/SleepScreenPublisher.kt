@@ -14,20 +14,29 @@ import com.bsplan.app.data.datastore.AppSettings
 import com.onyx.android.sdk.api.device.screensaver.ScreenResourceManager
 import com.onyx.android.sdk.api.device.screensaver.ScreenUtils
 import java.io.File
+import java.io.OutputStream
+import java.nio.file.Files
+import java.nio.file.StandardOpenOption
+import java.security.DigestOutputStream
+import java.security.MessageDigest
 import java.time.LocalDate
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 /**
- * Draws today's agenda and hands it to BOOX as the sleep screen (Oct 2026).
+ * Draws today's agenda and hands it to BOOX as the sleep screen.
  *
  * BOOX takes the image through the Onyx SDK (ScreenResourceManager.setScreensaver): its system app
- * (com.onyx) copies the file and its sleep screen (OnyxDaydreamService) shows the copy. Tested on the
- * Go 10.3 (Android 15): full size, upright. The copy lands in Pictures/ under the same file name.
+ * (com.onyx) is told the file's path and its sleep screen (OnyxDaydreamService) shows it.
  *
- * BOOX ignores a hand-off whose file name it already has: with one fixed name the sleep screen kept
- * the first image of the day (Go 10.3, 24 Oct 2026). So every image gets a new name, and the older
- * files are deleted here and in Pictures/, keeping the one before in case BOOX has not switched yet.
+ * The image goes straight into Pictures/. BOOX shows a sleep image from Pictures/<name>: a file
+ * handed over from a subfolder gets copied into Pictures/ as BOOX's own file, which an app without
+ * All Files Access cannot delete. Writing straight into Pictures/ keeps the file owned by BSPlan so
+ * updates replace it cleanly and turning the setting off deletes it so BOOX restores its own image.
+ * Legacy Pictures/BSPlan and Pictures/BooxDay folders are cleaned up where Android allows it.
+ *
+ * Every new image gets a unique filename and a SHA-256 receipt so cleanup only deletes BSPlan's own
+ * images and never touches user photos.
  *
  * Nothing is drawn or handed over when the day looks the same as last time ([fingerprint]).
  */
@@ -37,6 +46,7 @@ object SleepScreenPublisher {
     private const val KEY_FINGERPRINT = "fingerprint"
     private const val KEY_DATE = "date"
     private const val KEY_FILE = "file"
+    private const val KEY_OWNED_FILES = "owned_files"
     private const val NAME_PREFIX = "bsplan-today"
     /** The user's own image on its way back to BOOX ([handBack]). */
     private const val BACK_PREFIX = "bsplan-back"
@@ -44,11 +54,16 @@ object SleepScreenPublisher {
     private const val LEGACY_BACK_PREFIX = "booxday-back"
     /** The fixed name builds before 24 Oct 2026 used. */
     private const val OLD_FIXED_NAME = "booxday-today.png"
+    private val TODAY_FILE_PATTERN = Regex("^(?:$NAME_PREFIX|$LEGACY_NAME_PREFIX)-\\d{13}\\.png$")
+    private val BACK_FILE_PATTERN = Regex("^(?:$BACK_PREFIX|$LEGACY_BACK_PREFIX)-\\d{13}\\.jpg$")
 
     private val mutex = Mutex()
 
-    /** The folder BSPlan writes the image to; BOOX reads it from there. */
-    fun folder(): File = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "BSPlan")
+    /** Pictures/: where BSPlan writes the image and BOOX shows it from without making an owned copy. */
+    fun folder(): File = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+
+    /** Legacy subfolders used by older builds; cleaned up once empty. */
+    private fun legacyFolders(): List<File> = listOf(File(folder(), "BSPlan"), File(folder(), "BooxDay"))
 
     /** The day the image on the sleep screen shows, or null when none was handed over. */
     fun shownDate(context: Context): String? = prefs(context).getString(KEY_DATE, null)
@@ -60,6 +75,10 @@ object SleepScreenPublisher {
     suspend fun publish(context: Context, force: Boolean = false): Boolean = mutex.withLock {
         val app = context.applicationContext
         try {
+            if (!SleepAgenda.isEnabled(app)) {
+                Log.i(TAG, "Sleep screen publish skipped: disabled before render")
+                return@withLock true
+            }
             val nowMs = System.currentTimeMillis()
             val today = LocalDate.now()
             val (width, height, ppi) = panel(app)
@@ -85,22 +104,41 @@ object SleepScreenPublisher {
                 )
             )
             memo?.recycle()
+            if (!SleepAgenda.isEnabled(app)) {
+                bitmap.recycle()
+                Log.i(TAG, "Sleep screen hand-off aborted: disabled while rendering")
+                return@withLock true
+            }
             val previous = prefs(app).getString(KEY_FILE, null) ?: OLD_FIXED_NAME
-            val file = write(bitmap, "$NAME_PREFIX-$nowMs.png")
-            bitmap.recycle()
+            val file = File(folder().apply { mkdirs() }, "$NAME_PREFIX-$nowMs-v2.png")
+            val receipt = try {
+                writeImage(file) { out ->
+                    if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                        throw java.io.IOException("Failed to encode PNG for ${file.name}")
+                    }
+                }
+            } finally {
+                bitmap.recycle()
+            }
 
             val accepted = ScreenResourceManager.setScreensaver(app, file.absolutePath, false)
             Log.i(TAG, "Sleep screen ${if (accepted) "set" else "refused"}: $today, ${sizeClass.name.lowercase()} ${width}x$height, ${file.name}")
             if (accepted) lastWrite.succeeded(app) else lastWrite.failed(app, "BOOX didn't take the image")
             if (accepted) {
+                val owned = ownedFiles(app) + receipt
                 prefs(app).edit()
-                    .putString(KEY_FINGERPRINT, fingerprint).putString(KEY_DATE, today.toString()).putString(KEY_FILE, file.name)
+                    .putString(KEY_FINGERPRINT, fingerprint)
+                    .putString(KEY_DATE, today.toString())
+                    .putString(KEY_FILE, file.name)
+                    .putStringSet(KEY_OWNED_FILES, owned)
                     .apply()
-                deleteImages(keep = setOf(file.name, previous))
+                deleteImages(app, keep = setOf(file.name, previous))
             } else {
                 file.delete()
             }
             accepted
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            throw c
         } catch (t: Throwable) {
             Log.e(TAG, "Sleep screen not updated", t)
             lastWrite.failed(app, "the image couldn't be made")
@@ -132,13 +170,18 @@ object SleepScreenPublisher {
     }
 
     /**
-     * The setting was turned off: the image files go, BSPlan's and BOOX's copy in Pictures/,
+     * The setting was turned off: the image files go, BSPlan's in Pictures/ and any legacy folders,
      * so the sleep screen no longer shows a day that is over.
      */
     fun withdraw(context: Context) {
-        prefs(context).edit().clear().apply()
-        deleteImages(keep = emptySet())
-        runCatching { File(folder(), "$NAME_PREFIX.tmp").delete() }  // left by a write that was cut short
+        val app = context.applicationContext
+        val owned = ownedFiles(app)
+        prefs(app).edit().clear().apply()
+        deleteImages(app, keep = emptySet(), extraOwned = owned)
+        legacyFolders().forEach { dir ->
+            runCatching { File(dir, "$NAME_PREFIX.tmp").delete() }
+            runCatching { File(dir, "$LEGACY_NAME_PREFIX.tmp").delete() }
+        }
     }
 
     /**
@@ -149,11 +192,19 @@ object SleepScreenPublisher {
     suspend fun handBack(context: Context): Boolean = mutex.withLock {
         val app = context.applicationContext
         try {
-            val target = File(folder().apply { mkdirs() }, "$BACK_PREFIX-${System.currentTimeMillis()}.jpg")
-            SleepBackImage.file(app).copyTo(target)
+            val target = File(folder().apply { mkdirs() }, "$BACK_PREFIX-${System.currentTimeMillis()}-v2.jpg")
+            val receipt = writeImage(target) { out ->
+                SleepBackImage.file(app).inputStream().use { it.copyTo(out) }
+            }
             val accepted = ScreenResourceManager.setScreensaver(app, target.absolutePath, false)
             Log.i(TAG, "Own image ${if (accepted) "handed back" else "refused"}")
-            if (accepted) deleteImages(keep = setOf(target.name)) else target.delete()
+            if (accepted) {
+                val owned = ownedFiles(app) + receipt
+                prefs(app).edit().putStringSet(KEY_OWNED_FILES, owned).apply()
+                deleteImages(app, keep = setOf(target.name))
+            } else {
+                target.delete()
+            }
             accepted
         } catch (t: Throwable) {
             Log.e(TAG, "Own image not handed back", t)
@@ -161,22 +212,52 @@ object SleepScreenPublisher {
         }
     }
 
-    /** Deletes BSPlan's sleep images, in its folder, legacy BooxDay folder, and BOOX's copies in Pictures/, except [keep]. */
-    private fun deleteImages(keep: Set<String>) {
-        val picturesDir = folder().parentFile
-        val legacyDir = picturesDir?.let { File(it, "BooxDay") }
-        listOfNotNull(folder(), legacyDir, picturesDir).distinct().forEach { dir ->
+    /**
+     * Deletes BSPlan's sleep images in Pictures/ and legacy subfolders except [keep].
+     * New v2 files are verified against their recorded SHA-256 receipt before deletion so
+     * a user file placed under the same name is never deleted.
+     */
+    private fun deleteImages(context: Context, keep: Set<String>, extraOwned: Set<String> = emptySet()) {
+        val owned = ownedFiles(context) + extraOwned
+        val stillPresent = mutableSetOf<String>()
+        val receipts = owned.filter { '|' in it }.associateBy { it.substringBefore('|') }
+        val primaryDir = folder()
+        (listOf(primaryDir) + legacyFolders()).distinct().forEach { dir ->
             if (!dir.exists()) return@forEach
             runCatching {
-                dir.listFiles { f -> isOurImage(f.name) && f.isFile && f.name !in keep }
-                    ?.forEach { if (!it.delete()) Log.w(TAG, "Could not delete ${it.absolutePath}") }
+                dir.listFiles { f -> f.name !in keep && (isOurImage(f.name, owned) || f.name in receipts) && f.isFile }
+                    ?.forEach image@{
+                        val receipt = receipts[it.name]
+                        if (receipt != null) {
+                            if (dir != primaryDir) return@image
+                            val matches = runCatching { matchesReceipt(it, receipt) }.getOrElse { _ ->
+                                stillPresent += it.name // retry an unreadable file on the next cleanup
+                                return@image
+                            }
+                            if (!matches) return@image
+                        }
+                        if (!it.delete()) {
+                            stillPresent += it.name
+                            Log.w(TAG, "Could not delete ${it.absolutePath}")
+                        }
+                    }
             }.onFailure { Log.w(TAG, "Old sleep images not cleaned up in $dir: ${it.message}") }
+        }
+        legacyFolders().forEach { dir -> runCatching { dir.delete() } } // only removes when empty
+        val remainingOwned = owned.filterTo(mutableSetOf()) {
+            val name = it.substringBefore('|')
+            name in keep || name in stillPresent
+        }
+        if (remainingOwned != owned || extraOwned.isNotEmpty()) {
+            prefs(context).edit().putStringSet(KEY_OWNED_FILES, remainingOwned).apply()
         }
     }
 
-    internal fun isOurImage(name: String): Boolean =
-        ((name.startsWith(NAME_PREFIX) || name.startsWith(LEGACY_NAME_PREFIX)) && name.endsWith(".png")) ||
-            ((name.startsWith(BACK_PREFIX) || name.startsWith(LEGACY_BACK_PREFIX)) && name.endsWith(".jpg"))
+    private fun ownedFiles(context: Context): Set<String> =
+        prefs(context).getStringSet(KEY_OWNED_FILES, emptySet())?.toSet() ?: emptySet()
+
+    internal fun isOurImage(name: String, owned: Set<String> = emptySet()): Boolean =
+        name in owned || name == OLD_FIXED_NAME || TODAY_FILE_PATTERN.matches(name) || BACK_FILE_PATTERN.matches(name)
 
     /** The panel's portrait size in pixels and its pixels per inch. */
     internal fun panel(context: Context): Triple<Int, Int, Int> {
@@ -213,24 +294,40 @@ object SleepScreenPublisher {
     }
 
     /**
-     * Saves the image under its own name from the first byte (10 Dec 2026). Without All Files Access
-     * Android lets an app put only pictures in Pictures/: the "bsplan-today.tmp" this wrote first was
-     * refused (EPERM), so nobody without that access got a sleep screen ("the image couldn't be made").
-     * No temp file is needed: every image has a new name, and BOOX hears of it only once it is whole.
-     * Keep every name written here an image name (.png, .jpg).
+     * Saves the image under its own name from the first byte using CREATE_NEW and computes a
+     * SHA-256 content receipt (`name|length|hex`). Without All Files Access Android allows only
+     * image files in Pictures/ (no `.tmp` files).
      */
-    private fun write(bitmap: Bitmap, name: String): File {
-        val dir = folder().apply { mkdirs() }
-        val target = File(dir, name)
+    internal fun writeImage(target: File, write: (OutputStream) -> Unit): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        // Fail without truncating or deleting a file already present under this name.
+        val stream = Files.newOutputStream(target.toPath(), StandardOpenOption.CREATE_NEW)
         try {
-            val ok = target.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
-            if (!ok) throw java.io.IOException("Failed to encode PNG for $name")
+            DigestOutputStream(stream, digest).use(write)
+            return "${target.name}|${target.length()}|${digest.digest().toHex()}"
         } catch (t: Throwable) {
             runCatching { target.delete() }
             throw t
         }
-        return target
     }
+
+    // New v2 names deliberately do not match the legacy patterns. A replacement under
+    // the same name belongs to the user, even when its size and timestamp match.
+    internal fun matchesReceipt(file: File, receipt: String): Boolean {
+        if (!receipt.startsWith("${file.name}|${file.length()}|")) return false
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().toHex() == receipt.substringAfterLast('|')
+    }
+
+    private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
 
     private fun settings(context: Context): AppSettings = SleepAgenda.settings(context)
 

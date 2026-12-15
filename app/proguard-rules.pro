@@ -227,3 +227,17 @@
 -dontwarn org.ietf.jgss.GSSManager
 -dontwarn org.ietf.jgss.GSSName
 -dontwarn org.ietf.jgss.Oid
+
+#==============================================================================
+# APACHE HTTP LEGACY - Shared library loaded from tablet system JAR
+#==============================================================================
+# The merged manifest declares org.apache.http.legacy as a shared library, so at
+# runtime those class names load from the system JAR, not the APK. Keeping them
+# whole prevents R8 from merging unrelated classes (e.g. ML Kit Digital Ink)
+# into org.apache.http.impl.auth.BasicSchemeFactory and crashing on startup.
+-keep class org.apache.http.** { *; }
+-keep interface org.apache.http.** { *; }
+
+# Safe shrinking: strip unused code and resources without renaming classes or
+# reflection-accessed fields, and keep on-device crash traces readable.
+-dontobfuscate

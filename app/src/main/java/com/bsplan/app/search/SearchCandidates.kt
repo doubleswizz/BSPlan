@@ -2,6 +2,8 @@ package com.bsplan.app.search
 
 import com.bsplan.app.data.db.AppDatabase
 import com.bsplan.app.data.db.UnifiedOcrSearchResult
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -34,7 +36,12 @@ data class TaskSearchRow(
  */
 class SearchCandidates(private val db: AppDatabase) {
 
-    private class Entry(val result: (Double) -> UnifiedOcrSearchResult, val key: String, val date: String, val folded: String)
+    // Build keys and snippets only for the few hits kept for display.
+    private class Entry(
+        val result: (Double) -> Pair<String, UnifiedOcrSearchResult>,
+        val date: String,
+        val folded: String
+    )
 
     private val mutex = Mutex()
     private var events: List<Entry>? = null
@@ -43,53 +50,71 @@ class SearchCandidates(private val db: AppDatabase) {
     /** Results for [query], tier 1 and tier 3 of the dialog. Call from a background thread. */
     suspend fun search(query: String, perTierLimit: Int = 20): List<Pair<String, UnifiedOcrSearchResult>> {
         val words = SearchText.queryWords(query)
-        if (words.isEmpty()) return emptyList()
+        if (words.isEmpty() || perTierLimit <= 0) return emptyList()
         val (eventEntries, taskEntries) = load()
         val out = mutableListOf<Pair<String, UnifiedOcrSearchResult>>()
+        val job = currentCoroutineContext()
         for (entries in listOf(eventEntries, taskEntries)) {
-            val exact = entries.filter { SearchText.matchesWordStarts(it.folded, words) }
-            val exactKeys = exact.mapTo(HashSet()) { it.key }
-            val partial = entries.filter { it.key !in exactKeys && SearchText.matchesSubstrings(it.folded, words) }
-            exact.sortedByDescending { it.date }.take(perTierLimit).forEach { out += it.key to it.result(EXACT) }
-            partial.sortedByDescending { it.date }.take(perTierLimit).forEach { out += it.key to it.result(PARTIAL) }
+            val exact = mutableListOf<Entry>()
+            val partial = mutableListOf<Entry>()
+            // Insert after equal dates to retain the previous stable sort order.
+            for ((index, entry) in entries.withIndex()) {
+                if (index % 128 == 0) job.ensureActive()
+                val tier = when (SearchText.match(entry.folded, words)) {
+                    SearchText.Match.WORD_START -> exact
+                    SearchText.Match.SUBSTRING -> partial
+                    SearchText.Match.NONE -> continue
+                }
+                if (tier.size == perTierLimit && tier.last().date >= entry.date) continue
+                val before = tier.indexOfFirst { it.date < entry.date }
+                if (before < 0) tier.add(entry) else tier.add(before, entry)
+                if (tier.size > perTierLimit) tier.removeAt(perTierLimit)
+            }
+            exact.forEach { out += it.result(EXACT) }
+            partial.forEach { out += it.result(PARTIAL) }
         }
         return out
     }
 
     private suspend fun load(): Pair<List<Entry>, List<Entry>> = mutex.withLock {
-        val loadedEvents = events ?: (
-            db.calendarEventDao().getSearchRows().map { eventEntry(it, "CALENDAR_EVENT", "CE_") } +
-                db.localEventDao().getSearchRows().map { eventEntry(it, "LOCAL_EVENT", "LE_") }
-            ).also { events = it }
+        val loadedEvents = events ?: run {
+            val rows = db.calendarEventDao().getSearchRows()
+            val entries = rows.mapTo(ArrayList(rows.size)) { eventEntry(it, "CALENDAR_EVENT", "CE_") }
+            db.localEventDao().getSearchRows().mapTo(entries) { eventEntry(it, "LOCAL_EVENT", "LE_") }
+            entries
+        }.also { events = it }
         val loadedTasks = tasks ?: db.taskDao().getSearchRows().map(::taskEntry).also { tasks = it }
         loadedEvents to loadedTasks
     }
 
     private fun eventEntry(row: EventSearchRow, type: String, keyPrefix: String) = Entry(
         result = { score ->
-            UnifiedOcrSearchResult(
+            (keyPrefix + row.id) to UnifiedOcrSearchResult(
                 id = row.id, sourceType = type, sourceId = row.id, pageId = "",
                 sourceTitle = row.title, sourceDate = row.dayId,
                 snippet = row.description?.take(200) ?: row.title, score = score
             )
         },
-        key = keyPrefix + row.id,
         date = row.dayId,
         // A line break keeps a word at the end of the title apart from the description's first
-        folded = SearchText.fold(row.title + "\n" + (row.description ?: "")),
+        folded = SearchText.fold(if (row.description.isNullOrEmpty()) row.title else row.title + "\n" + row.description),
     )
 
     private fun taskEntry(row: TaskSearchRow) = Entry(
         result = { score ->
-            UnifiedOcrSearchResult(
+            ("T_" + row.id) to UnifiedOcrSearchResult(
                 id = row.id, sourceType = "TASK", sourceId = row.id, pageId = row.pageId,
                 sourceTitle = null, sourceDate = row.dayDate,
                 snippet = row.typedText ?: row.convertedText ?: row.recognizedText ?: "", score = score
             )
         },
-        key = "T_" + row.id,
         date = row.dayDate,
-        folded = SearchText.fold(listOfNotNull(row.typedText, row.convertedText, row.recognizedText).joinToString("\n")),
+        folded = SearchText.fold(when {
+            row.convertedText == null && row.recognizedText == null -> row.typedText.orEmpty()
+            row.typedText == null && row.recognizedText == null -> row.convertedText.orEmpty()
+            row.typedText == null && row.convertedText == null -> row.recognizedText.orEmpty()
+            else -> listOfNotNull(row.typedText, row.convertedText, row.recognizedText).joinToString("\n")
+        }),
     )
 
     companion object {

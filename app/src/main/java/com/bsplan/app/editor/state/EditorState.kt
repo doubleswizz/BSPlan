@@ -15,6 +15,7 @@ import com.bsplan.app.ui.SnackConf
 import com.bsplan.app.ui.SnackState
 import android.util.Log
 import com.bsplan.app.utils.TaggedLog
+import kotlinx.coroutines.launch
 
 enum class Mode {
     Draw, Erase, Select, Line
@@ -52,9 +53,14 @@ class EditorState(
         private set
 
     fun refreshDayPageInfo() {
-        val currentDate = dayDate
-        if (currentDate != null) {
-            dayPageInfo = appRepository.dayPageRepository.getPageInfoForDate(currentDate)
+        val currentDate = dayDate ?: return
+        pageView.coroutineScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val info = appRepository.dayPageRepository.getPageInfoForDate(currentDate)
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+                if (dayDate == currentDate) {
+                    dayPageInfo = info
+                }
+            }
         }
     }
 

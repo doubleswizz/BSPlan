@@ -1439,10 +1439,16 @@ object PageDataManager {
         synchronized(accessLock) {
             val list = strokes.getOrPut(pageId) { mutableListOf() }
             val map = strokesById.getOrPut(pageId) { hashMapOf() }
-            val presentIds = list.mapTo(HashSet(list.size)) { it.id }
-            val newStrokes = strokesToAdd.filter { presentIds.add(it.id) }
-            list.addAll(newStrokes)
-            newStrokes.forEach { map[it.id] = it }
+            if (map.size < list.size) {
+                for (existing in list) {
+                    map.putIfAbsent(existing.id, existing)
+                }
+            }
+            for (stroke in strokesToAdd) {
+                if (map.putIfAbsent(stroke.id, stroke) == null) {
+                    list.add(stroke)
+                }
+            }
         }
     }
 
@@ -1587,10 +1593,14 @@ object PageDataManager {
 
     // Phase 3 (Oct 2026): under the lock, and no crash when the page was evicted meanwhile
     fun indexStrokes(scope: CoroutineScope, pageId: String) {
-        scope.launch {
+        scope.launch(Dispatchers.Default) {
             synchronized(accessLock) {
                 val list = strokes[pageId] ?: return@synchronized
-                strokesById[pageId] = HashMap(list.associateBy { it.id })
+                val map = HashMap<String, Stroke>(list.size)
+                for (stroke in list) {
+                    map[stroke.id] = stroke
+                }
+                strokesById[pageId] = map
             }
         }
     }
@@ -2170,10 +2180,15 @@ object PageDataManager {
             // 5. Add map entry overhead (approx 40 bytes per entry)
             totalBytes += 40L * 4 // 4 maps (strokes, images, backgrounds, bitmaps)
 
-            // Convert to MB and update cache
+            // Convert to MB and update cache without drifting upward on repeated updates
             val memoryUsedMB = (totalBytes / (1024 * 1024)).toInt()
+            val previousMB = entrySizeMB[pageId] ?: 0
             entrySizeMB[pageId] = memoryUsedMB
-            currentCacheSizeMB += memoryUsedMB * sign
+            currentCacheSizeMB = when {
+                sign > 0 -> maxOf(0, currentCacheSizeMB - previousMB + memoryUsedMB)
+                sign < 0 -> maxOf(0, currentCacheSizeMB - previousMB)
+                else -> maxOf(0, currentCacheSizeMB - previousMB + memoryUsedMB)
+            }
             memoryUsedMB
         }
     }
@@ -2202,20 +2217,23 @@ object PageDataManager {
 
     private fun freeMemory(cacheSizeLimit: Int): Boolean {
         log.d("freeMemory($cacheSizeLimit)")
-        synchronized(accessLock) {
-            // A page whose image save is pending keeps its bitmap until saved (a few seconds)
-            val pagesToRemove = strokes.keys.filter { it != currentPage && !protectedPages.contains(it) && !hasPendingPersist(it) }
-            for (pageId in pagesToRemove) {
-                if (currentCacheSizeMB <= cacheSizeLimit) break
-                log.d("Clearing page (all except current) $pageId, requested by freeMemory")
-                if (!removePage(pageId)) {
-                    log.w("Skipped removing page $pageId (became active during memory cleanup)")
-                    continue
-                }
-            }
-            currentCacheSizeMB = maxOf(0, currentCacheSizeMB)
-            return currentCacheSizeMB <= cacheSizeLimit
+        // Collect eviction candidates under a brief lock, then remove one-by-one so the
+        // main thread is never stalled across an entire eviction pass during memory pressure.
+        val pagesToRemove = synchronized(accessLock) {
+            strokes.keys.filter { it != currentPage && !protectedPages.contains(it) && !hasPendingPersist(it) }
         }
+        for (pageId in pagesToRemove) {
+            if (currentCacheSizeMB <= cacheSizeLimit) break
+            log.d("Clearing page (all except current) $pageId, requested by freeMemory")
+            if (!removePage(pageId)) {
+                log.w("Skipped removing page $pageId (became active during memory cleanup)")
+                continue
+            }
+        }
+        synchronized(accessLock) {
+            currentCacheSizeMB = maxOf(0, currentCacheSizeMB)
+        }
+        return currentCacheSizeMB <= cacheSizeLimit
     }
 
     /**

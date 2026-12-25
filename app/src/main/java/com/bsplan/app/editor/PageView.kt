@@ -183,7 +183,8 @@ class PageView(
         }
 
 
-    var pageFromDb = appRepository.pageRepository.getById(currentPageId)
+    @Volatile
+    var pageFromDb: Page? = null
 
     private var dbStrokes = AppDatabase.getDatabase(context).strokeDao()
     private var dbImages = AppDatabase.getDatabase(context).ImageDao()
@@ -289,11 +290,14 @@ class PageView(
 
             currentPageId = newPageId
             loadRedrawPendingPageId = newPageId
+            pageFromDb = null
+            if (oldId != newPageId) {
+                PageDataManager.releasePage(oldId)
+            }
             coroutineScope.launch {
                 updateOnExit(oldId)
                 persistBitmapDebounced(oldId)
             }
-            pageFromDb = appRepository.pageRepository.getById(currentPageId)
             PageDataManager.setPage(newPageId)
             PageDataManager.setExpectedDimensions(newPageId, viewWidth, viewHeight)
             zoomLevel.value = PageDataManager.getPageZoom(currentPageId)
@@ -360,7 +364,9 @@ class PageView(
 
         coroutineScope.launch(Dispatchers.Default) {
             updateOnExit(pageIdToSave)
-            PageDataManager.forcePersistBitmap(context, pageIdToSave)
+            if (!isDynamicPlannerPage()) {
+                PageDataManager.forcePersistBitmap(context, pageIdToSave)
+            }
         }
         cleanJob()
     }
@@ -368,15 +374,19 @@ class PageView(
     private fun loadPage() {
         logCache.i("Init from persist layer, pageId: $currentPageId")
         windowedCanvas.scale(zoomLevel.value, zoomLevel.value)
-        val bookId = pageFromDb?.notebookId
         val loadingPageId = currentPageId
 
         loadingJob = coroutineScope.launch(Dispatchers.IO) {
             try {
+                val loadedPage = appRepository.pageRepository.getById(loadingPageId)
+                if (loadingPageId == currentPageId) {
+                    pageFromDb = loadedPage
+                }
+                val bookId = loadedPage?.notebookId
                 val timeToLoad = measureTimeMillis {
                     logCache.d("Start page, id $currentPageId")
-                    PageDataManager.requestPageLoadJoin(appRepository, currentPageId, bookId)
-                    logCache.d("Got page data (PageView.loadPage). id $currentPageId")
+                    PageDataManager.requestPageLoadJoin(appRepository, loadingPageId, bookId)
+                    logCache.d("Got page data (PageView.loadPage). id $loadingPageId")
                 }
                 logCache.d("All strokes loaded in $timeToLoad ms")
                 // TODO: If we put it in loadPage(…) sometimes it will try to refresh
@@ -418,15 +428,11 @@ class PageView(
             return
         }
 
-        PageDataManager.appendStrokes(currentPageId, strokesToAdd)  // Phase 3: locked, no read-then-replace
+        PageDataManager.appendStrokes(currentPageId, strokesToAdd)  // Phase 3: locked, updates strokesById in O(batch)
         // Infinite scroll disabled - page height is fixed to viewHeight
         // Users should use multi-page system for additional space
 
         saveStrokesToPersistLayer(strokesToAdd)
-        PageDataManager.indexStrokes(coroutineScope, currentPageId)
-
-        // Update Page.updatedAt for OCR staleness detection
-        persistPageUpdatedAt()
 
         persistBitmapDebounced()
 
@@ -438,13 +444,9 @@ class PageView(
     }
 
     fun removeStrokes(strokeIds: List<String>) {
-        PageDataManager.removeStrokes(strokeIds, currentPageId)  // Phase 3: locked, no read-then-replace
+        PageDataManager.removeStrokes(strokeIds, currentPageId)  // Phase 3: locked, updates strokesById in O(batch)
         removeStrokesFromPersistLayer(strokeIds)
-        PageDataManager.indexStrokes(coroutineScope, currentPageId)
         PageDataManager.recomputeHeight(currentPageId)
-
-        // Update Page.updatedAt for OCR staleness detection
-        persistPageUpdatedAt()
 
         persistBitmapDebounced()
 
@@ -465,12 +467,11 @@ class PageView(
             PagePersistenceGate.withWrite(pageId) {
                 if (appRepository.pageRepository.getById(pageId) != null) {
                     dbStrokes.replaceOnPage(pageId, sourceIds, replacements)
+                    appRepository.pageRepository.updateUpdatedAt(pageId)
                 }
             }
         }
-        PageDataManager.indexStrokes(coroutineScope, pageId)
         PageDataManager.recomputeHeight(pageId)
-        persistPageUpdatedAt()
         persistBitmapDebounced()
         PageDataManager.invalidatePreviewCache(pageId)
         DrawCanvas.contentChanged.tryEmit(Unit)
@@ -491,6 +492,7 @@ class PageView(
                     }
 
                     dbStrokes.create(strokes)
+                    appRepository.pageRepository.updateUpdatedAt(pageId)
                     true
                 }
 
@@ -634,6 +636,7 @@ class PageView(
         val pageId = currentPageId
         PagePersistenceWriter.submit("delete ${strokeIds.size} strokes on $pageId") {
             appRepository.strokeRepository.deleteByIdsOnPage(pageId, strokeIds)
+            appRepository.pageRepository.updateUpdatedAt(pageId)
         }
     }
 
@@ -1330,6 +1333,15 @@ class PageView(
         const val MIN_EMIT_INTERVAL_MS = 100L  // Rate limit: max 1 emit per 100ms
     }
 
+    private fun isDynamicPlannerPage(): Boolean {
+        val bg = pageFromDb?.background
+        if (bg == "month_grid" || bg == "day_planner") return true
+        val mode = com.bsplan.app.ui.calendar.PlannerNavigationState.mode
+        return pageFromDb?.notebookId == null &&
+            (mode == com.bsplan.app.ui.calendar.PlannerViewMode.Month ||
+                mode == com.bsplan.app.ui.calendar.PlannerViewMode.Day)
+    }
+
     // should be run after every modification of widowedBitmap.
     // Especially, on major ones -- this persistent bitmap will be used to reinitialize page.
     // if its not correct, might cause ghosting
@@ -1346,6 +1358,14 @@ class PageView(
             )
         } else {
             log.d("CACHE_SKIP: Surface not synced, skipping cache during persist")
+        }
+
+        // Dynamic planner templates (month_grid and day_planner) never read disk previews
+        // (loadInitialBitmap always renders live calendar/task data). Skipping disk PNG
+        // compression avoids copying an 18+ MB bitmap while holding synchronized(windowedBitmap)
+        // on every writing pause.
+        if (isDynamicPlannerPage()) {
+            return
         }
 
         // Rate limit: don't spawn more than one coroutine per MIN_EMIT_INTERVAL_MS for same page

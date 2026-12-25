@@ -371,7 +371,6 @@ fun MainScreen(
     var localCalendars by remember { mutableStateOf<List<LocalCalendar>>(emptyList()) }
     var showAddCalendarDialog by remember { mutableStateOf(false) }
     var syncedEventCountForSwitch by remember { mutableStateOf(0) }
-    var memoRefreshTrigger by remember { mutableIntStateOf(0) }
 
     // Expanded events view state
     var isEventsExpanded by remember { mutableStateOf(false) }
@@ -1130,7 +1129,6 @@ fun MainScreen(
     LaunchedEffect(Unit) {
         DrawCanvas.contentChanged.collectLatest {
             delay(300) // Batch rapid stroke events
-            memoRefreshTrigger++
 
             val currentDate = selectedDateState.value
             val isMemoMode = DrawCanvas.memoModeChanged.value
@@ -4284,7 +4282,10 @@ private fun PersistentCanvasHost(
                 check()
                 delay(1_500L)  // the page's ink may still be loading
                 check()
-                DrawCanvas.contentChanged.collect { check() }
+                DrawCanvas.contentChanged.collectLatest {
+                    delay(400L)
+                    check()
+                }
             }
 
             // PERF: Protect the active planner canvas page from cache eviction
